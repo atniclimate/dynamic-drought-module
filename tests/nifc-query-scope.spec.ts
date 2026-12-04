@@ -1,4 +1,5 @@
-import { expect, test, type Page } from './offline-test';
+import { expect, test, type Page, type Route } from './offline-test';
+import type { Polygon } from 'geojson';
 
 import { REGIONS } from '../src/config/regions';
 import {
@@ -10,9 +11,9 @@ import {
 } from '../src/config/wildfire-presentation';
 import { buildMinimapWildfireQueryBody } from '../src/state/minimap-wildfire';
 import { leafletBoundsToMapLibre } from '../src/util/bbox';
-import { gotoApp, layerPill, regionSelect, waitForLayerSettled } from './helpers';
+import { gotoApp, layerCheckbox, layerPill, regionSelect, waitForLayerSettled } from './helpers';
 import { BCWS_OUT_FIELDS } from '../src/util/bcws-perimeter-read';
-import { NIFC_STUB, PNW_POLYGON, fulfillBcws, isBcwsRequestUrl, stubWildfireFeeds } from './wildfire-fixtures';
+import { NIFC_STUB, PNW_POLYGON, fulfillBcws, isBcwsRequestUrl, matchingNifcPostFeatures, stubWildfireFeeds } from './wildfire-fixtures';
 
 /**
  * FE-16 (2026-08-28): the NIFC WFIGS perimeters query must stay inside the
@@ -25,6 +26,29 @@ import { NIFC_STUB, PNW_POLYGON, fulfillBcws, isBcwsRequestUrl, stubWildfireFeed
  * the map key both say the outline is generalized and by how much.
  */
 test.describe('NIFC WFIGS query scope', () => {
+  test('a failed later NIFC page keeps the wildfire discovered on the first page', async ({ page }) => {
+    const offsets: string[] = [];
+    await page.route(
+      (url) => url.pathname.includes('WFIGS_Interagency_Perimeters_Current') && url.searchParams.get('f') === 'geojson',
+      async (route) => {
+        const offset = new URLSearchParams(route.request().postData() ?? '').get('resultOffset');
+        if (offset === null) return route.fallback();
+        offsets.push(offset);
+        if (offset !== '0') return route.fulfill({ status: 503 });
+        return route.fulfill({ json: {
+          type: 'FeatureCollection',
+          exceededTransferLimit: true,
+          features: [NIFC_STUB.features[1]]
+        } });
+      }
+    );
+    await gotoApp(page, '?region=washington_state&view=brief&layers=states');
+    await expect.poll(() => offsets.indexOf('0')).toBeGreaterThanOrEqual(0);
+    await expect.poll(() => offsets.indexOf('1', offsets.indexOf('0') + 1)).toBeGreaterThan(0);
+    await expect(page.locator('#region-indicators .brief-row--fire')).toHaveText('Synthetic Butte');
+    await expect(page.locator('#region-briefing-btn')).toHaveAttribute('data-brief-fill', 'pulse');
+  });
+
   test('the perimeters query names its fields and asks the service to generalize', async ({
     page
   }) => {
@@ -38,7 +62,9 @@ test.describe('NIFC WFIGS query scope', () => {
         url.pathname.endsWith('/query') &&
         url.searchParams.get('f') === 'geojson',
       async (route) => {
-        queries.push(route.request().url());
+        if (route.request().method() === 'GET' && new URL(route.request().url()).searchParams.get('returnGeometry') !== 'false') {
+          queries.push(route.request().url());
+        }
         await route.fallback();
       }
     );
@@ -633,8 +659,20 @@ function currentFireCell(page: Page): ReturnType<Page['locator']> {
   return page.locator('.impact-hazard[data-horizon="current"][data-hazard="fire"]');
 }
 
-test.describe('DDM-P14-T07: the briefing and the minimap read the loaded NIFC collection', () => {
-  test('(a) a briefing on a place inside the loaded envelope reads the collection: no second WFIGS request, count matches the briefing\'s own rule (every type, deduplicated)', async ({
+async function answerNifcPost<T extends { geometry: Polygon }>(
+  route: Route,
+  form: URLSearchParams,
+  features: readonly T[]
+): Promise<void> {
+  if (form.get('returnCountOnly') === 'true') return route.fulfill({ json: { count: 0 } });
+  const matches = matchingNifcPostFeatures(form, features);
+  if (!matches) return route.fallback();
+  const records = form.get('returnGeometry') === 'true' ? matches : matches.map((feature) => ({ ...feature, geometry: null }));
+  await route.fulfill({ json: { type: 'FeatureCollection', features: records } });
+}
+
+test.describe('DDM-P14-T07: NIFC briefing and minimap query scope', () => {
+  test('(a) a named-area briefing reads its envelope and outline even with a ready layer', async ({
     page
   }) => {
     await stubWildfireFeeds(page);
@@ -672,7 +710,7 @@ test.describe('DDM-P14-T07: the briefing and the minimap read the loaded NIFC co
             poly_IncidentName: 'Synthetic Ring Around Washington'
           },
           geometry: {
-            type: 'Polygon',
+            type: 'Polygon' as const,
             coordinates: [
               [
                 [-127, 43],
@@ -693,21 +731,27 @@ test.describe('DDM-P14-T07: the briefing and the minimap read the loaded NIFC co
         }
       ]
     };
-    const geojsonQueries: string[] = [];
+    const viewportQueries: string[] = [];
+    const briefingQueries: URLSearchParams[] = [];
+    const outlineQueries: URLSearchParams[] = [];
     await page.route(
       (url) =>
         url.href.includes('WFIGS_Interagency_Perimeters_Current') && url.pathname.endsWith('/query'),
       async (route) => {
         const request = route.request();
         if (request.method() === 'POST') {
-          // The minimap's own count-only feed; not this case's subject.
-          return route.fulfill({
-            status: 200,
-            contentType: 'application/json',
-            body: JSON.stringify({ count: 0 })
-          });
+          const form = new URLSearchParams(request.postData() ?? '');
+          if (form.get('returnGeometry') === 'false') outlineQueries.push(form);
+          return answerNifcPost(route, form, CASE_A_STUB.features);
         }
-        geojsonQueries.push(request.url());
+        const params = new URL(request.url()).searchParams;
+        if (params.get('returnGeometry') === 'false') {
+          briefingQueries.push(params);
+          const rectangle = params.get('geometry')!.split(',').map(Number) as [number, number, number, number];
+          const matches = CASE_A_STUB.features.filter((feature) => fixtureMeetsRectangle(feature.geometry, rectangle));
+          return route.fulfill({ json: { type: 'FeatureCollection', features: matches.map((feature) => ({ ...feature, geometry: null })) } });
+        }
+        viewportQueries.push(request.url());
         await route.fulfill({
           status: 200,
           contentType: 'application/geo+json',
@@ -718,7 +762,9 @@ test.describe('DDM-P14-T07: the briefing and the minimap read the loaded NIFC co
 
     await gotoApp(page, '?region=washington_state&view=brief&layers=nifc-fires,places');
     await waitForLayerSettled(page, 'nifc-fires');
-    expect(geojsonQueries, "the layer's own boot query").toHaveLength(1);
+    expect(viewportQueries, "the layer's own boot query").toHaveLength(1);
+    expect(briefingQueries).toHaveLength(0);
+    expect(outlineQueries).toHaveLength(0);
 
     // The default region is Washington (src/config/regions.ts's
     // DEFAULT_REGION); the region-briefing trigger opens its anchored state
@@ -754,10 +800,11 @@ test.describe('DDM-P14-T07: the briefing and the minimap read the loaded NIFC co
     const claim = currentFireCell(page).locator('.impact-claim').first();
     await expect(claim).toContainText(expectedText);
 
-    expect(
-      geojsonQueries,
-      'the briefing answered from the loaded collection; no second WFIGS request'
-    ).toHaveLength(1);
+    expect(viewportQueries).toHaveLength(1);
+    expect(briefingQueries).toHaveLength(1);
+    expect(briefingQueries[0]?.get('geometryType')).toBe('esriGeometryEnvelope');
+    expect(outlineQueries).toHaveLength(1);
+    expect(outlineQueries[0]?.get('geometryType')).toBe('esriGeometryPolygon');
   });
 
   test('(b) a covered minimap framing reads the collection: no count-only POST for it, its count matches the declared filter', async ({
@@ -803,6 +850,7 @@ test.describe('DDM-P14-T07: the briefing and the minimap read the loaded NIFC co
         const request = route.request();
         if (request.method() === 'POST') {
           const body = new URLSearchParams(request.postData() ?? '');
+          if (body.get('returnCountOnly') !== 'true') return route.fallback();
           countGeometries.push(body.get('geometry') ?? '');
           if (holdRefresh) await refreshHeld;
           return route.fulfill({
@@ -888,12 +936,12 @@ test.describe('DDM-P14-T07: the briefing and the minimap read the loaded NIFC co
     ).toBe(false);
   });
 
-  test('(c) with the layer OFF, the briefing issues exactly one bounded WFIGS request and aborts when the panel closes', async ({
+  test('(c) with the layer off, the briefing aborts its envelope and outline reads when the panel closes', async ({
     page
   }) => {
     await stubOtherBriefingLanes(page);
     const geojsonQueries: string[] = [];
-    const outlineQueries: string[] = [];
+    const outlineQueries: URLSearchParams[] = [];
     let releaseHeld = (): void => undefined;
     const held = new Promise<void>((resolve) => {
       releaseHeld = resolve;
@@ -904,8 +952,14 @@ test.describe('DDM-P14-T07: the briefing and the minimap read the loaded NIFC co
       async (route) => {
         // The bounded box read is the GET. A place with its own outline also posts that outline once (M-113):
         // held and answered like the box read, counted apart.
-        if (route.request().method() === 'POST') outlineQueries.push(route.request().url());
-        else geojsonQueries.push(route.request().url());
+        const request = route.request();
+        if (request.method() === 'POST') {
+          const form = new URLSearchParams(request.postData() ?? '');
+          if (form.get('returnGeometry') !== 'false') return route.fallback();
+          outlineQueries.push(form);
+        } else if (new URL(request.url()).searchParams.get('returnGeometry') === 'false') {
+          geojsonQueries.push(request.url());
+        } else return route.fallback();
         await held;
         await route.fulfill({
           status: 200,
@@ -916,7 +970,10 @@ test.describe('DDM-P14-T07: the briefing and the minimap read the loaded NIFC co
     );
     const failures: string[] = [];
     page.on('requestfailed', (request) => {
-      if (request.url().includes('WFIGS_Interagency_Perimeters_Current')) failures.push(request.url());
+      if (!request.url().includes('WFIGS_Interagency_Perimeters_Current')) return;
+      const params = request.method() === 'POST'
+        ? new URLSearchParams(request.postData() ?? '') : new URL(request.url()).searchParams;
+      if (params.get('returnGeometry') === 'false') failures.push(request.url());
     });
 
     // `layers=places` only: the perimeters layer is never activated, so
@@ -927,7 +984,8 @@ test.describe('DDM-P14-T07: the briefing and the minimap read the loaded NIFC co
     await page.locator('#region-briefing-btn').click();
 
     await expect.poll(() => geojsonQueries.length).toBe(1);
-    expect(outlineQueries.length, 'at most one outline read beside the box read').toBeLessThanOrEqual(1);
+    await expect.poll(() => outlineQueries.length).toBe(1);
+    expect(outlineQueries[0]?.get('geometryType')).toBe('esriGeometryPolygon');
     const params = new URL(geojsonQueries[0]!).searchParams;
     expect(params.get('resultRecordCount')).toBe(String(NIFC_AREA_QUERY_RECORD_CAP));
     expect(params.get('f')).toBe('geojson');
@@ -940,7 +998,7 @@ test.describe('DDM-P14-T07: the briefing and the minimap read the loaded NIFC co
     expect(east).toBeLessThanOrEqual(WASHINGTON_BRIEFING_BBOX[2] + 0.01);
 
     await page.locator('.impact-panel-close').click();
-    await expect.poll(() => failures.length).toBeGreaterThan(0);
+    await expect.poll(() => failures.length).toBe(2);
 
     releaseHeld();
   });
@@ -950,12 +1008,8 @@ test.describe('DDM-P14-T07: the briefing and the minimap read the loaded NIFC co
   }) => {
     await stubWildfireFeeds(page);
     await stubOtherBriefingLanes(page);
-    // Oregon, not Florida: `impactSynthesis` (src/config/capability-matrix.ts)
-    // is 'none' for every place outside the 'pnw' family (WA, OR, ID) or
-    // 'ak-hi', so a Florida briefing never renders the twelve-cell horizon
-    // matrix this case reads at all (a product capability boundary, not a
-    // bug); Oregon keeps the matrix while extending beyond the sub-state
-    // Central Oregon framing's loaded envelope.
+    // The selected region extends beyond the zoomed-in viewport and has
+    // the twelve-cell horizon matrix this case reads.
     const VIEWPORT_STUB = {
       type: 'FeatureCollection',
       features: [NIFC_STUB.features[0]!]
@@ -963,6 +1017,7 @@ test.describe('DDM-P14-T07: the briefing and the minimap read the loaded NIFC co
     const OREGON_BRIEFING_STUB = {
       type: 'FeatureCollection',
       features: [
+        ...VIEWPORT_STUB.features,
         {
           type: 'Feature',
           properties: {
@@ -970,23 +1025,22 @@ test.describe('DDM-P14-T07: the briefing and the minimap read the loaded NIFC co
             attr_IncidentName: 'Synthetic Deschutes',
             attr_IncidentTypeCategory: 'WF'
           },
-          geometry: null
+          geometry: PNW_POLYGON(-121.9, 43.6)
         }
       ]
     };
     const viewportQueries: string[] = [];
     const briefingQueries: string[] = [];
+    const outlineQueries: URLSearchParams[] = [];
     await page.route(
       (url) =>
         url.href.includes('WFIGS_Interagency_Perimeters_Current') && url.pathname.endsWith('/query'),
       async (route) => {
         const request = route.request();
         if (request.method() === 'POST') {
-          return route.fulfill({
-            status: 200,
-            contentType: 'application/json',
-            body: JSON.stringify({ count: 0 })
-          });
+          const form = new URLSearchParams(request.postData() ?? '');
+          if (form.get('returnGeometry') === 'false') outlineQueries.push(form);
+          return answerNifcPost(route, form, OREGON_BRIEFING_STUB.features);
         }
         const requestUrl = new URL(request.url());
         if (requestUrl.searchParams.get('resultRecordCount') !== null) {
@@ -1009,12 +1063,13 @@ test.describe('DDM-P14-T07: the briefing and the minimap read the loaded NIFC co
       }
     );
 
-    // found-153: a deep link fits Oregon before the lazy briefing runtime
-    // opens. Its viewport re-query could therefore replace the original
-    // Washington collection and correctly count both old fixture polygons.
-    // Central Oregon's region door opens the containing state with fit:false
-    // (sidebar.ts), preserving the smaller, already-ready loaded envelope.
-    await gotoApp(page, '?region=central_oregon&view=console&layers=nifc-fires,places');
+    // Enable the viewport layer only after zooming inside Central Oregon.
+    // Its desktop door briefs the entire region without moving the camera.
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await gotoApp(page, '?region=central_oregon&view=console&layers=places');
+    await page.locator('#map canvas.maplibregl-canvas').focus();
+    for (let i = 0; i < 3; i++) await page.keyboard.press('Equal');
+    await layerCheckbox(page, 'nifc-fires').check();
     await expect(layerPill(page, 'nifc-fires')).toHaveClass(/\bready\b/);
     expect(viewportQueries, 'one populated viewport read before opening the briefing').toHaveLength(1);
     expect(VIEWPORT_STUB.features).toHaveLength(1);
@@ -1025,11 +1080,13 @@ test.describe('DDM-P14-T07: the briefing and the minimap read the loaded NIFC co
     expect(west).toBeLessThan(east);
     expect(south).toBeLessThan(north);
     expect(bboxesOverlap(coordinatesBbox(VIEWPORT_STUB.features[0]!.geometry), [west, south, east, north])).toBe(true);
+    expect(bboxesOverlap(coordinatesBbox(OREGON_BRIEFING_STUB.features[1]!.geometry), [west, south, east, north])).toBe(false);
     await page.locator('#region-briefing-btn').click();
-    await expect(page.locator('#impact-panel-title')).toHaveText('Oregon');
+    await expect(page.locator('#impact-panel-title')).toHaveText('Central Oregon');
 
     const expectedText = buildNifcAreaPerimeterClaim(
-      OREGON_BRIEFING_STUB.features.map((feature) => feature.properties.attr_IncidentTypeCategory)
+      OREGON_BRIEFING_STUB.features.map((feature) => feature.properties.attr_IncidentTypeCategory),
+      { onPlace: 2 }
     );
     const claim = currentFireCell(page).locator('.impact-claim').first();
     await expect(claim).toContainText(expectedText);
@@ -1038,6 +1095,8 @@ test.describe('DDM-P14-T07: the briefing and the minimap read the loaded NIFC co
       briefingQueries,
       'a place outside the loaded envelope issues its own bounded read, never a false zero from the collection'
     ).toHaveLength(1);
+    expect(outlineQueries).toHaveLength(1);
+    expect(outlineQueries[0]?.get('geometryType')).toBe('esriGeometryPolygon');
     const briefingParams = new URL(briefingQueries[0]!).searchParams;
     expect(briefingParams.get('resultRecordCount')).toBe(String(NIFC_AREA_QUERY_RECORD_CAP));
     const selectionEnvelope = (briefingParams.get('geometry') ?? '').split(',').map(Number);
@@ -1048,7 +1107,7 @@ test.describe('DDM-P14-T07: the briefing and the minimap read the loaded NIFC co
     expect(selectionSouth).toBeLessThan(selectionNorth);
     expect(
       selectionWest < west || selectionSouth < south || selectionEast > east || selectionNorth > north,
-      'the whole-state selection extends beyond the ready viewport collection'
+      'the selected region extends beyond the ready viewport collection'
     ).toBe(true);
     expect(viewportQueries, 'the region door did not replace the loaded viewport collection').toHaveLength(1);
     await expect(layerPill(page, 'nifc-fires')).toHaveClass(/\bready\b/);

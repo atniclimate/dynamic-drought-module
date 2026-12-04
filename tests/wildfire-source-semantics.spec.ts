@@ -1303,7 +1303,7 @@ test('SPC complete no-area singleton accepts absent or false transfer flags at e
       globalThis.fetch = async () => new Response(JSON.stringify({
         type: 'FeatureCollection', ...fields,
         features: [{ type: 'Feature', geometry: null,
-          properties: { dn: 0, valid: '202610071200', expire: '202610081200' } }]
+          properties: { dn: 0, valid: '202610071200', expire: '209910081200' } }]
       }), { status: 200, headers: { 'content-type': 'application/geo+json' } });
       await activateSpc(harness.map);
       expect(registry.getStatus('spc-fire-weather')).toBe('no-data');

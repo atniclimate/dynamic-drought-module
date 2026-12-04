@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
  * the plumes and reports 'error'; the timer pauses while the tab is hidden and
  * ends with deactivate.
  * Outlook: a refresh replaces the data in place; an outlook past its own
- * expire time is not drawn and reports the no-data status.
+ * expire time is cleared and reports unavailable when no current area remains.
  *
  * Runs under plain `node --test` (Node 24 strips types).
  */
@@ -75,6 +75,7 @@ globalThis.document = {
 const { registry } = await import('../src/state/registry.ts');
 const hms = await import('../src/layers/hms-smoke.ts');
 const spc = await import('../src/layers/spc-fire-weather.ts');
+const { isSpcNoArea } = await import('../src/state/spc-no-area.ts');
 
 const polygon = { type: 'Polygon', coordinates: [[[-120, 46], [-119, 46], [-119, 47], [-120, 46]]] };
 const collection = (n, properties = {}) => ({
@@ -199,8 +200,27 @@ test('SPC outlook refreshes in place and does not draw an outlook past its expir
     await fireRefresh();
     assert.equal(map.adds, 1, 'the source was never re-added');
     assert.equal(map.setDatas.at(-1).features.length, 0, 'an expired outlook is not drawn');
-    assert.equal(registry.getStatus('spc-fire-weather'), 'no-data');
-    assert.equal(env.timeBars.has('spc-fire-weather'), true, 'its stamp still states the period');
+    assert.equal(registry.getStatus('spc-fire-weather'), 'error');
+    assert.equal(env.timeBars.has('spc-fire-weather'), false, 'the expired outlook has no current stamp');
+
+    for (const expires of [['202001010000', '209912312359'], ['209912312359', '202001010000']]) {
+      state.body = { type: 'FeatureCollection', features: expires.map((expire) => outlook(expire).features[0]) };
+      await fireRefresh();
+      assert.deepEqual(map.setDatas.at(-1).features.map((f) => f.properties.expire), ['209912312359']);
+      assert.equal(registry.getStatus('spc-fire-weather'), 'degraded');
+    }
+
+    state.body = outlook('209902301200');
+    await fireRefresh();
+    assert.equal(map.setDatas.at(-1).features.length, 0, 'a malformed expiry cannot keep an outlook current');
+    assert.equal(registry.getStatus('spc-fire-weather'), 'degraded');
+    assert.equal(env.timeBars.has('spc-fire-weather'), false);
+
+    state.body = collection(1, { dn: 0, expire: '209913011200' });
+    state.body.features[0].geometry = null;
+    await fireRefresh();
+    assert.equal(registry.getStatus('spc-fire-weather'), 'degraded');
+    assert.equal(isSpcNoArea(), false, 'a malformed expiry cannot certify a no-area answer');
 
     state.body = outlook('209912312359');
     await fireRefresh();
@@ -210,6 +230,77 @@ test('SPC outlook refreshes in place and does not draw an outlook past its expir
 
     spc.deactivate(map);
     assert.equal(timers.length, 0);
+  } finally {
+    spc.deactivate(map);
+    restore();
+  }
+});
+
+test('SPC expiry clears the current no-area answer before a replacement request settles', async (t) => {
+  let now = Date.parse('2026-09-27T11:59:00Z');
+  t.mock.method(Date, 'now', () => now);
+  const { state, restore } = stubFetch();
+  const map = fakeMap();
+  let release;
+  try {
+    state.body = collection(1, { dn: 0, valid: '202609261200', expire: '202609271200' });
+    state.body.features[0].geometry = null;
+    await spc.activate(map);
+    assert.equal(isSpcNoArea(), true);
+    assert.equal(env.timeBars.has('spc-fire-weather'), true);
+
+    globalThis.fetch = () => new Promise((resolve) => { release = resolve; });
+    const deadline = timers.find((timer) => timer.ms === 60_000);
+    assert.ok(deadline, 'the issuer expiry is scheduled before the periodic refresh');
+    now += 60_000;
+    assert.equal(isSpcNoArea(), false, 'the Key cannot pick up an expired absence before the timer runs');
+    deadline.fn();
+    assert.equal(isSpcNoArea(), false);
+    assert.equal(env.timeBars.has('spc-fire-weather'), false);
+    assert.equal(registry.getStatus('spc-fire-weather'), 'error');
+
+    await flush();
+    release(new Response(null, { status: 500 }));
+    await flush();
+    assert.equal(isSpcNoArea(), false);
+    assert.equal(env.timeBars.has('spc-fire-weather'), false);
+    assert.equal(registry.getStatus('spc-fire-weather'), 'error');
+    assert.equal(timers.length, 1, 'a failed refresh leaves polling in place');
+  } finally {
+    spc.deactivate(map);
+    restore();
+  }
+  assert.equal(timers.length, 0);
+});
+
+test('SPC expires individual contours during an in-flight poll and drops its response on cancellation', async (t) => {
+  let now = Date.parse('2026-09-27T11:29:30Z');
+  t.mock.method(Date, 'now', () => now);
+  const { state, restore } = stubFetch();
+  const map = fakeMap();
+  let release;
+  try {
+    state.body = collection(2, { dn: 5, expire: '202609271300' });
+    state.body.features[0].properties = { dn: 8, expire: '202609271200' };
+    await spc.activate(map);
+
+    globalThis.fetch = () => new Promise((resolve) => { release = resolve; });
+    now += 30 * 60 * 1000;
+    await fireRefresh();
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0].ms, 30_000, 'a running poll keeps the issuer deadline armed');
+    now += 30_000;
+    await fireRefresh();
+    assert.deepEqual(map.setDatas.at(-1).features.map((f) => f.properties.dn), [5]);
+    assert.equal(registry.getStatus('spc-fire-weather'), 'degraded');
+    assert.equal(env.timeBars.has('spc-fire-weather'), true);
+
+    spc.deactivate(map);
+    release(new Response(JSON.stringify(collection(1, { dn: 10 }))));
+    await flush();
+    assert.equal(map.getSource('spc-fire-weather'), undefined);
+    assert.equal(timers.length, 0);
+    assert.equal(env.timeBars.has('spc-fire-weather'), false);
   } finally {
     spc.deactivate(map);
     restore();

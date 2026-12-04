@@ -6,12 +6,12 @@
  * no such answer (review, 2026-11-13).
  */
 
-let spcNoArea = false;
+let noAreaExpiresAt: number | null = null;
 
-export function setSpcNoArea(value: boolean): void {
-  spcNoArea = value;
+export function setSpcNoArea(expiresAt: number | null): void {
+  noAreaExpiresAt = expiresAt;
 }
 
 export function isSpcNoArea(): boolean {
-  return spcNoArea;
+  return noAreaExpiresAt !== null && Date.now() < noAreaExpiresAt;
 }

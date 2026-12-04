@@ -41,6 +41,7 @@ import type { IssuerSwatch } from '../ui/popup-frame';
 import { buildSpcFireWeatherPopupModel } from '../ui/popups';
 import { clearTimeBar, setTimeBar } from '../ui/time-bar';
 import { fetchJsonWithBudget } from '../util/fetch';
+import { parseSpcMoment } from '../util/spc-time';
 import { registry } from '../state/registry';
 import { setSpcNoArea } from '../state/spc-no-area';
 
@@ -83,7 +84,8 @@ function resolveBeforeId(map: maplibregl.Map): string | undefined {
 
 /** The outlook category a `dn` names, or undefined for a value SPC_FIREWX_CATEGORIES does not carry. */
 function category(dn: unknown): (typeof SPC_FIREWX_CATEGORIES)[number] | undefined {
-  const n = typeof dn === 'number' ? dn : Number(dn);
+  if (typeof dn !== 'number' && typeof dn !== 'string') return undefined;
+  const n = Number(dn);
   return SPC_FIREWX_CATEGORIES.find((c) => c.dn === n);
 }
 
@@ -117,28 +119,13 @@ function buildQueryUrl(): string {
 // The time statement (DDM-P8-T02)
 // ---------------------------------------------------------------------------
 
-/** The SPC `valid` / `expire` field (`YYYYMMDDHHMM`, UTC) as epoch ms, or null when it does not parse. */
-function spcMs(value: unknown): number | null {
-  if (typeof value !== 'string' || !/^\d{12}$/.test(value)) return null;
-  const ms = Date.UTC(
-    Number(value.slice(0, 4)),
-    Number(value.slice(4, 6)) - 1,
-    Number(value.slice(6, 8)),
-    Number(value.slice(8, 10)),
-    Number(value.slice(10, 12))
-  );
-  return Number.isNaN(ms) ? null : ms;
-}
-
 /**
  * "Sep 8, 2026, 12:00 UTC" from the SPC `valid` / `expire` field
- * (`YYYYMMDDHHMM`, UTC). Pinned to UTC, unlike the popup's local-time
- * rendering, so the stamp reads the same for every viewer and matches the
- * other UTC-pinned stamps. Null when the field does not parse: the stamp
- * then says the period is not stated rather than printing a raw string.
+ * (`YYYYMMDDHHMM`, UTC). The stamp reads the same for every viewer and
+ * omits any period edge the service did not supply as a valid timestamp.
  */
 function spcMomentUtc(value: unknown): string | null {
-  const ms = spcMs(value);
+  const ms = parseSpcMoment(value);
   if (ms === null) return null;
   return new Intl.DateTimeFormat('en-US', {
     month: 'short',
@@ -263,11 +250,20 @@ export async function activate(map: maplibregl.Map): Promise<void> {
 /** The outlook is reissued up to five times daily; a tab left open must re-ask. */
 const REFRESH_INTERVAL_MS = 30 * 60 * 1000;
 let refreshTimer: number | null = null;
+let expiryTimer: number | null = null;
+let enforceExpiry: (() => void) | null = null;
+
+function clearExpiry(): void {
+  if (expiryTimer !== null) window.clearTimeout(expiryTimer);
+  expiryTimer = null;
+  enforceExpiry = null;
+}
 
 function scheduleRefresh(map: maplibregl.Map): void {
   if (refreshTimer !== null) window.clearTimeout(refreshTimer);
   refreshTimer = window.setTimeout(() => {
     refreshTimer = null;
+    enforceExpiry?.();
     void load(map, false);
   }, REFRESH_INTERVAL_MS);
 }
@@ -312,8 +308,9 @@ async function load(map: maplibregl.Map, initial: boolean): Promise<void> {
     console.warn('[spc-fire-weather] outlook fetch failed.', err);
     // The last good outlook must not stay up as current beside an error.
     (map.getSource(SOURCE_ID) as maplibregl.GeoJSONSource | undefined)?.setData(EMPTY);
+    clearExpiry();
+    setSpcNoArea(null);
     clearTimeBar(LAYER_KEY);
-    setSpcNoArea(false);
     reportStatus('error');
     scheduleRefresh(map);
     return;
@@ -322,20 +319,70 @@ async function load(map: maplibregl.Map, initial: boolean): Promise<void> {
   // A late response to a torn-down activation must not render.
   if (signal.aborted) return;
 
-  const features = geojson?.features ?? [];
-  // An outlook past its own expire time is not today's answer: nothing is
-  // drawn and the status is the no-data one; the stamp still states its period.
-  const expireMs = spcMs(features[0]?.properties?.['expire']);
-  const expired = expireMs !== null && expireMs <= Date.now();
-  // An area whose `dn` is none of the outlook's categories is dropped, never
-  // drawn under an invented one; the issuance's own times still stand above.
-  const known = features.filter((f) => category(f.properties?.['dn']) !== undefined);
-  const dropped = known.length < features.length;
-  if (dropped && !expired) {
+  scheduleRefresh(map);
+  renderOutlook(map, geojson, noArea, truncated);
+}
+
+function renderOutlook(
+  map: maplibregl.Map,
+  geojson: FeatureCollection,
+  noArea: Readonly<Record<string, unknown>> | null,
+  truncated: boolean
+): void {
+  clearExpiry();
+  const now = Date.now();
+  const noAreaExpireMs = parseSpcMoment(noArea?.['expire']);
+  const malformedNoArea = noArea?.['expire'] != null && noAreaExpireMs === null;
+  let expired = noAreaExpireMs !== null && noAreaExpireMs <= now;
+  const currentNoArea = !malformedNoArea && !expired ? noArea : null;
+  let nextExpiry = currentNoArea !== null ? noAreaExpireMs ?? Infinity : Infinity;
+  let malformedExpiry = malformedNoArea;
+  let dropped = false;
+  const known = geojson.features.filter((feature) => {
+    const expire = feature.properties?.['expire'];
+    const expireMs = parseSpcMoment(expire);
+    if (expire != null && expireMs === null) {
+      malformedExpiry = true;
+      return false;
+    }
+    if (expireMs !== null && expireMs <= now) {
+      expired = true;
+      return false;
+    }
+    if (category(feature.properties?.['dn']) !== undefined) {
+      if (expireMs !== null) nextExpiry = Math.min(nextExpiry, expireMs);
+      return true;
+    }
+    dropped = true;
+    return false;
+  });
+  if (dropped) {
     console.warn('[spc-fire-weather] outlook returned an unrecognized dn; those areas are not drawn.');
   }
-  const drawn = expired ? EMPTY : dropped ? { ...geojson, features: known } : geojson;
-  const partial = truncated || dropped;
+  const drawn = { ...geojson, features: known };
+  const partial = truncated || dropped || malformedExpiry || expired;
+
+  if (Number.isFinite(nextExpiry)) {
+    const checkExpiry = () => {
+      if (expiryTimer !== null) window.clearTimeout(expiryTimer);
+      expiryTimer = null;
+      const delay = nextExpiry - Date.now();
+      if (delay > 0) {
+        if (delay <= REFRESH_INTERVAL_MS) expiryTimer = window.setTimeout(checkExpiry, delay);
+        return;
+      }
+      renderOutlook(map, geojson, noArea, truncated);
+      if (refreshTimer !== null) {
+        window.clearTimeout(refreshTimer);
+        refreshTimer = null;
+        void load(map, false);
+      }
+    };
+    enforceExpiry = checkExpiry;
+    if (nextExpiry - now <= REFRESH_INTERVAL_MS) {
+      expiryTimer = window.setTimeout(checkExpiry, nextExpiry - now);
+    }
+  }
 
   const source = map.getSource(SOURCE_ID) as maplibregl.GeoJSONSource | undefined;
   if (source) {
@@ -347,17 +394,14 @@ async function load(map: maplibregl.Map, initial: boolean): Promise<void> {
       attribution: 'NOAA SPC'
     });
   }
-  scheduleRefresh(map);
-
   // The outlook is the displayed surface from here on, outlined areas or
   // none; its time statement stands for both.
-  installTimeBar(features, noArea);
-  // The Key says "No Risk Areas Forecast" only for the issuer's own no-area answer still inside its period.
-  const noAreaExpireMs = noArea === null ? null : spcMs(noArea['expire']);
-  setSpcNoArea(noArea !== null && (noAreaExpireMs === null || noAreaExpireMs > Date.now()));
+  setSpcNoArea(currentNoArea !== null ? noAreaExpireMs ?? Infinity : null);
+  if (partial && !known.length) clearTimeBar(LAYER_KEY);
+  else installTimeBar(known, currentNoArea);
 
   if (drawn.features.length === 0) {
-    reportStatus(partial && !expired ? 'degraded' : 'no-data');
+    reportStatus(expired ? 'error' : partial ? 'degraded' : 'no-data');
     return;
   }
 
@@ -371,7 +415,7 @@ async function load(map: maplibregl.Map, initial: boolean): Promise<void> {
     // produced; for an empty palette the two disagree and both are invalid, so
     // the helper throws instead of emitting either.
     const colorExpression = matchExpression(
-      ['get', 'dn'],
+      ['to-number', ['get', 'dn']],
       SPC_FIREWX_CATEGORIES.map((c) => [c.dn, c.color] as const),
       SPC_FIREWX_DEFAULT_COLOR,
       'SPC_FIREWX_CATEGORIES'
@@ -420,6 +464,7 @@ async function load(map: maplibregl.Map, initial: boolean): Promise<void> {
  */
 export function cancelActivation(): void {
   masterController?.abort();
+  clearExpiry();
   if (refreshTimer !== null) window.clearTimeout(refreshTimer);
   refreshTimer = null;
 }
@@ -431,7 +476,7 @@ export function deactivate(map: maplibregl.Map): void {
   if (map.getLayer(OUTLINE_LAYER_ID)) map.removeLayer(OUTLINE_LAYER_ID);
   if (map.getSource(SOURCE_ID)) map.removeSource(SOURCE_ID);
   clearTimeBar(LAYER_KEY);
-  setSpcNoArea(false);
+  setSpcNoArea(null);
 }
 
 /**
@@ -448,11 +493,18 @@ export function bindPopups(map: maplibregl.Map): void {
     // adversarial pass, finding 4).
     kind: 'condition-surface',
     layerIds: [FILL_LAYER_ID],
-    label: (feature) => `${categoryLabel(feature.properties?.['dn'])} fire weather`,
+    label: (feature) => {
+      const expiresAt = parseSpcMoment(feature.properties?.['expire']);
+      return expiresAt !== null && expiresAt <= Date.now()
+        ? null
+        : `${categoryLabel(feature.properties?.['dn'])} fire weather`;
+    },
     // The outlook polygon's frame model (S30D D1 M26b), painted by the
     // coordinator.
     respond: (feature) => {
       const props: GeoJsonProperties = feature.properties ?? null;
+      const expiresAt = parseSpcMoment(props?.['expire']);
+      if (expiresAt !== null && expiresAt <= Date.now()) return null;
       return {
         model: buildSpcFireWeatherPopupModel(categoryLabel(props?.dn), props, categorySwatch(props?.dn))
       };

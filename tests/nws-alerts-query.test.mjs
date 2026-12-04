@@ -177,10 +177,25 @@ test('a malformed answer is unreadable, never zero alerts', () => {
     ['no window at all', collection([wwa({ ...good, ends: ' ', expiration: null })])],
     ['a point, not a polygon', collection([wwa(good, { type: 'Point', coordinates: [-122, 47] })])],
     ['an office that is not text', collection([wwa({ ...good, wfo: 7 })])],
-    ['a transfer flag that is not a boolean', collection([], { exceededTransferLimit: 'yes' })]
+    ['a transfer flag that is not a boolean', collection([], { exceededTransferLimit: 'yes' })],
+    ['a nested transfer flag that is not a boolean', collection([], {
+      exceededTransferLimit: true,
+      properties: { exceededTransferLimit: 'yes' }
+    })]
   ]) {
     assert.equal(parseMapPayload(body, ENSO), null, why);
   }
   assert.deepEqual(parseMapPayload(collection([]), ENSO), { held: [], truncated: false });
-  assert.equal(parseMapPayload(collection([], { exceededTransferLimit: true }), ENSO).truncated, true);
+});
+
+test('the reader reports truncation when either ArcGIS transfer flag is true', () => {
+  for (const [fields, truncated] of [
+    [{ exceededTransferLimit: true }, true],
+    [{ properties: { exceededTransferLimit: true } }, true],
+    [{ properties: { exceededTransferLimit: false } }, false],
+    [{ exceededTransferLimit: false, properties: { exceededTransferLimit: true } }, true],
+    [{ exceededTransferLimit: true, properties: { exceededTransferLimit: false } }, true]
+  ]) {
+    assert.deepEqual(parseMapPayload(collection([], fields), ENSO), { held: [], truncated });
+  }
 });

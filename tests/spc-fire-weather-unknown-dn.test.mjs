@@ -79,6 +79,7 @@ async function activateWith(features) {
     await spc.activate(map);
     return {
       drawn: map.sources.get('spc-fire-weather')?.data,
+      color: map.getLayer('spc-fire-weather-fill')?.paint['fill-color'],
       status: registry.getStatus('spc-fire-weather'),
       headline: getTimeBarSpec()?.stamp.headline,
       noAreaAnswer: isSpcNoArea(),
@@ -104,7 +105,8 @@ test('a response of only unrecognized areas is degraded, never a false no-data',
   assert.equal(status, 'degraded');
 });
 
-test("the issuer's no-area answer leads the stamp headline with SPC's own term and reads no-data", async () => {
+test("the issuer's current no-area answer leads the stamp headline with SPC's own term and reads no-data", async (t) => {
+  t.mock.method(Date, 'now', () => Date.parse('2026-09-26T18:00:00Z'));
   const noArea = { type: 'Feature', geometry: null, properties: { dn: 0, valid: '202609261200', expire: '202609271200' } };
   const { status, headline } = await activateWith([noArea]);
   assert.equal(status, 'no-data');
@@ -116,7 +118,10 @@ test("the Key's no-risk wording holds only for the issuer's own no-area answer i
   // The issuer's no-area answer, still valid.
   assert.equal((await activateWith([noArea(later)])).noAreaAnswer, true);
   // The same answer past its expire time is not today's answer.
-  assert.equal((await activateWith([noArea('202609271200')])).noAreaAnswer, false);
+  const expired = await activateWith([noArea('202009271200')]);
+  assert.equal(expired.noAreaAnswer, false);
+  assert.equal(expired.status, 'error');
+  assert.equal(expired.headline, undefined);
   // An empty collection is no-data too, but SPC said nothing of the kind.
   const empty = await activateWith([]);
   assert.equal(empty.status, 'no-data');
@@ -137,4 +142,11 @@ test('known categories draw as before and read ready', async () => {
   assert.deepEqual(drawn.features.map((f) => f.properties.dn), [5, 10]);
   assert.equal(status, 'ready');
   assert.deepEqual(warnings, []);
+});
+
+test('numeric text gets the same category color as a number; a list is not a category', async () => {
+  const { drawn, color, status } = await activateWith([area('8'), area([5])]);
+  assert.deepEqual(drawn.features.map((feature) => feature.properties.dn), ['8']);
+  assert.deepEqual(color[1], ['to-number', ['get', 'dn']]);
+  assert.equal(status, 'degraded');
 });

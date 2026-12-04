@@ -352,6 +352,13 @@ export function buildNifcAreaPerimeterClaim(
   const total = incidentTypes.length;
   const onPlace = options.onPlace;
   if (total === 0) {
+    if (options.truncated) {
+      const wider = 'The service did not return a complete count for the wider search area.';
+      if (onPlace === undefined) return wider;
+      const boundary = onPlace === 0 ? 'No current mapped NIFC wildfire perimeter intersects' :
+        `${onPlace} current mapped NIFC wildfire ${onPlace === 1 ? 'perimeter intersects' : 'perimeters intersect'}`;
+      return `${boundary} this place's mapped boundary. ${wider}`;
+    }
     // The outline lies inside the box, so an empty box is empty on the place too.
     return onPlace === undefined
       ? `No current mapped NIFC fire perimeters intersect ${NIFC_AREA_QUERY_EXTENT}.`
@@ -360,14 +367,15 @@ export function buildNifcAreaPerimeterClaim(
 
   // The cap is this briefing's own resultRecordCount, not the service's limit.
   const floor = options.truncated
-    // DRAFT wording
-    ? ` The service returned the ${NIFC_AREA_QUERY_RECORD_CAP} records this briefing asks for, so this count is a lower bound.`
+    ? total >= NIFC_AREA_QUERY_RECORD_CAP
+      ? ` The service returned the ${NIFC_AREA_QUERY_RECORD_CAP} records this briefing asks for, so this count is a lower bound.`
+      : ' The service returned an incomplete set of records, so this count is a lower bound.'
     : '';
   const verb = total === 1 ? 'perimeter intersects' : 'perimeters intersect';
   // The box is wider than the place, so a place that carries its own outline leads with how many of the
   // wildfire perimeters meet that outline (the owner's wording choice of 2026-11-16).
   const lead =
-    onPlace === undefined || counts.wildfire === 0
+    onPlace === undefined || (counts.wildfire === 0 && onPlace === 0)
       ? ''
       : onPlace === 0
         ? "No current mapped NIFC wildfire perimeter intersects this place's mapped boundary. "

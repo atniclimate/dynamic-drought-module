@@ -45,6 +45,7 @@ import { ExpiringLruCache } from '../util/bounded-cache';
 import { fetchJsonWithBudget, isFetchTimeout } from '../util/fetch';
 import { heatRiskMoment, isoDayLocal } from '../util/iso-day';
 import { isObject } from '../util/guards';
+import { parseSpcMoment } from '../util/spc-time';
 import { trendLineSvg, type TrendPoint } from '../ui/charts';
 import { categoryImpact } from './category-impacts';
 import { makeClaim, todayIso } from './evidence';
@@ -563,44 +564,60 @@ function simplifyRing(ring: number[][], tolerance: number): number[][] {
  * counter-clockwise; GeoJSON winds the other way) and rounded as the point
  * query is, each rounded vertex sent once. An outline longer than
  * `MAX_OUTLINE_CHARS` is simplified (`OUTLINE_TOLERANCES`) until it fits.
- * Null when the geometry is not a polygon, a ring is malformed, a longitude
- * leaves [-180, 180] (an unwrapped ring across the antimeridian, which the
- * service would read as a different place), or the outline does not fit even
- * at the coarsest tolerance.
+ * Exact reads preserve the input vertices and decline an outline that cannot be sent intact.
+ * Null when the geometry is not a polygon, a ring is malformed, an uncut
+ * ring crosses the antimeridian, a longitude leaves [-180, 180], or the
+ * outline does not fit even at the coarsest tolerance.
  */
-export function esriPlacePolygon(geometry: Geometry | null | undefined): string | null {
+export function esriPlacePolygon(geometry: Geometry | null | undefined, exact = false): string | null {
   const polygons =
     geometry?.type === 'Polygon' ? [geometry.coordinates] : geometry?.type === 'MultiPolygon' ? geometry.coordinates : null;
   if (!polygons) return null;
   const rounded: { ring: number[][]; exterior: boolean }[] = [];
+  let exactVertexChars = 0;
   for (const polygon of polygons) {
     for (const [index, source] of polygon.entries()) {
       if (source.length < 4) return null;
       const ring: number[][] = [];
+      let previousLongitude = source.at(-1)![0]!;
       for (const [lng, lat] of source) {
         if (!Number.isFinite(lng) || !Number.isFinite(lat) || Math.abs(lng!) > 180 || Math.abs(lat!) > 90) return null;
-        const point = [round4(lng!), round4(lat!)];
+        if (Math.abs(previousLongitude - lng!) > 180) return null;
+        previousLongitude = lng!;
+        const point = exact ? [lng!, lat!] : [round4(lng!), round4(lat!)];
         const last = ring[ring.length - 1];
-        if (!last || last[0] !== point[0] || last[1] !== point[1]) ring.push(point);
+        if (!last || last[0] !== point[0] || last[1] !== point[1]) {
+          if (exact) {
+            // The brackets and comma of each pair already cost three characters.
+            exactVertexChars += String(lng).length + String(lat).length + 3;
+            if (exactVertexChars > MAX_OUTLINE_CHARS) return null;
+          }
+          ring.push(point);
+        }
       }
+      if (exact && (ring.length < 4 || ring[0]![0] !== ring.at(-1)![0] || ring[0]![1] !== ring.at(-1)![1])) return null;
       // A ring smaller than the rounding (an islet or hole under about 11 m) has nothing to send.
       if (ring.length < 4) continue;
       rounded.push({ ring, exterior: index === 0 });
     }
   }
   if (rounded.length === 0) return null;
-  for (const tolerance of [0, ...OUTLINE_TOLERANCES]) {
-    const rings = rounded.map(({ ring: source, exterior }) => {
+  outlines: for (const tolerance of exact ? [0] : [0, ...OUTLINE_TOLERANCES]) {
+    const rings: number[][][] = [];
+    for (const { ring: source, exterior } of rounded) {
       const ring = tolerance === 0 ? [...source] : simplifyRing(source, tolerance);
       // Twice the signed area: positive is counter-clockwise.
+      const [originX, originY] = ring[0]!;
       let turn = 0;
       for (const [i, [x, y]] of ring.entries()) {
         const [nx, ny] = ring[(i + 1) % ring.length]!;
-        turn += x! * ny! - nx! * y!;
+        if (Math.abs(nx! - x!) > 180) continue outlines;
+        turn += (x! - originX!) * (ny! - originY!) - (nx! - originX!) * (y! - originY!);
       }
+      if (exact && turn === 0) return null;
       if (exterior === turn > 0) ring.reverse();
-      return ring;
-    });
+      rings.push(ring);
+    }
     const outline = JSON.stringify({ rings, spatialReference: { wkid: 4326 } });
     if (outline.length <= MAX_OUTLINE_CHARS) return outline;
   }
@@ -1088,8 +1105,7 @@ function serviceRectangle(
  * even when the layer is off, which is the common case.
  */
 async function nifcClaimFromLoadedCollection(
-  requestBbox: readonly [number, number, number, number],
-  placeGeometry: Geometry | null | undefined
+  requestBbox: readonly [number, number, number, number]
 ): Promise<SourceResult | null> {
   // S30D P3-TRUTH (repair round 2): this read tests the ONE rectangle the
   // network read below sends the service, normalized and split by
@@ -1154,18 +1170,7 @@ async function nifcClaimFromLoadedCollection(
       ? feature.properties.attr_IncidentTypeCategory
       : undefined
   );
-  // A place that carries its own outline: the wildfire perimeters whose geometry meets it (M-113).
-  const onPlace =
-    placeGeometry?.type === 'Polygon' || placeGeometry?.type === 'MultiPolygon'
-      ? deduped.filter(
-          (feature) =>
-            isObject(feature) &&
-            isObject(feature.properties) &&
-            classifyNifcIncidentType(feature.properties.attr_IncidentTypeCategory) === 'wildfire' &&
-            geometriesOverlap(feature.geometry as Geometry | null, placeGeometry)
-        ).length
-      : undefined;
-  const text = buildNifcAreaPerimeterClaim(incidentTypes, onPlace === undefined ? {} : { onPlace });
+  const text = buildNifcAreaPerimeterClaim(incidentTypes);
 
   return {
     ok: true,
@@ -1175,25 +1180,41 @@ async function nifcClaimFromLoadedCollection(
       nifcAreaClaim(
         text,
         isoDayLocal(new Date(loaded.fetchedAt)),
-        nifcPerimetersReading(incidentTypes, false, onPlace)
+        nifcPerimetersReading(incidentTypes, false)
       )
     ]
   };
 }
 
+/** Attribute-only GeoJSON pages still carry the feature and classification fields. */
+function nifcAttributePage(json: unknown) {
+  const features = featuresOf(json);
+  if (!isObject(json) || json.type !== 'FeatureCollection') throw new Error('Invalid NIFC feature collection');
+  const nested = isObject(json.properties) ? json.properties.exceededTransferLimit : undefined;
+  if ([json.exceededTransferLimit, nested].some((flag) => flag !== undefined && typeof flag !== 'boolean')) {
+    throw new Error('Invalid NIFC transfer limit');
+  }
+  const properties = features.map((feature) => {
+    if (!isObject(feature) || feature.type !== 'Feature' || !isObject(feature.properties) ||
+        !Object.hasOwn(feature.properties, 'attr_IncidentTypeCategory')) throw new Error('Invalid NIFC feature');
+    return feature.properties;
+  });
+  return {
+    properties,
+    truncated: features.length >= NIFC_AREA_QUERY_RECORD_CAP || json.exceededTransferLimit === true || nested === true
+  };
+}
+
 /**
- * The wildfire perimeters that meet the place's own outline (M-113), asked of
- * the service as the Drought Monitor's area read asks: the outline posted as a
- * form. Undefined when the place carries no outline the service can take, or
- * the read does not answer; the box count then stands alone, as it always did.
- * Never rejects.
+ * Count the wildfire perimeters that meet an intact outline posted to the service.
+ * An unsupported outline or incomplete reply leaves only the wider box count.
  */
 async function nifcWildfiresOnPlace(
   context: BoundarySelectionContext,
   signal: AbortSignal
 ): Promise<number | undefined> {
-  const outline = esriPlacePolygon(context.placeGeometry);
-  if (outline === null) return undefined;
+  const outline = esriPlacePolygon(context.placeGeometry, true);
+  if (outline === null || signal.aborted) return undefined;
   try {
     const query = esriEnvelopeQuery(outline, 'attr_UniqueFireIdentifier,attr_IncidentTypeCategory', NIFC_AREA_QUERY_RECORD_CAP);
     query.set('geometryType', 'esriGeometryPolygon');
@@ -1208,16 +1229,15 @@ async function nifcWildfiresOnPlace(
       signal,
       TIMEOUT_MS
     );
+    const page = nifcAttributePage(json);
+    if (page.truncated) return undefined;
     const seen = new Set<unknown>();
-    return featuresOf(json).filter((feature) => {
-      if (!isObject(feature) || !isObject(feature.properties)) return false;
-      if (classifyNifcIncidentType(feature.properties.attr_IncidentTypeCategory) !== 'wildfire') return false;
+    for (const properties of page.properties) {
+      if (classifyNifcIncidentType(properties.attr_IncidentTypeCategory) !== 'wildfire') continue;
       // One fire can carry several perimeter records: counted once, as the box count does.
-      const id = feature.properties.attr_UniqueFireIdentifier ?? feature;
-      if (seen.has(id)) return false;
-      seen.add(id);
-      return true;
-    }).length;
+      seen.add(properties.attr_UniqueFireIdentifier ?? properties);
+    }
+    return seen.size;
   } catch (err) {
     if (!signal.aborted) warnSourceFailure('NIFC place-outline query', err);
     return undefined;
@@ -1239,12 +1259,11 @@ function nifcPerimetersReading(
 ): WfigsPerimetersReading {
   const counts = { wildfire: 0, prescribed: 0, other: 0 };
   for (const value of incidentTypes) counts[classifyNifcIncidentType(value)] += 1;
-  // The outline lies inside the box, so a box with no wildfire has none on the place: the sentence and the reading agree.
   return {
     kind: 'wfigs-perimeters',
     ...counts,
     lowerBound,
-    ...(onPlace === undefined ? {} : { onPlace: counts.wildfire === 0 ? 0 : onPlace })
+    ...(onPlace === undefined ? {} : { onPlace })
   };
 }
 
@@ -1275,24 +1294,19 @@ function nifcAreaClaim(
  * available). Wildfire, Prescribed fire, and unclassified records stay
  * distinct; zero mapped perimeters is also a plain observation.
  *
- * The sentence names the bounding box, not "this area" (DR-024 b): the box
- * is wider than the boundary, so a positive count is a count over the box,
- * and a page returned at the record cap is reported as a lower bound. The
- * polygon-exact query that would make the count a count over the place is
- * backed up on origin at feature/nifc-perimeter-evidence (905671d) and was
- * set aside by that ruling.
+ * The wider count covers the bounding box. A complete service match of the
+ * intact outline supplies a separate on-place wildfire count. A box page at
+ * the record cap gives a lower bound.
  *
- * DDM-P14-T07: when the perimeters layer is on the map and already covers
- * this bbox, `nifcClaimFromLoadedCollection` answers from its loaded
- * collection first, issuing no request at all; this function's network read
- * runs only when that fast path declines (layer off, not loaded, or this
- * bbox reaches outside what it has loaded).
+ * A box-only selection can reuse the drawn layer's collection when it already
+ * covers the box. Outline selections use a service match at full detail.
  */
 export async function fetchNifcClaims(
   context: BoundarySelectionContext,
   signal: AbortSignal
 ): Promise<SourceResult> {
   const { lng, lat } = context.lngLat;
+  const hasOutline = context.placeGeometry?.type === 'Polygon' || context.placeGeometry?.type === 'MultiPolygon';
   const incompleteCrossingEnvelope =
     !context.serviceBbox &&
     (context.bboxCrossesAntimeridian === true ||
@@ -1324,9 +1338,10 @@ export async function fetchNifcClaims(
   // `settleLazy`: a load that fails, a defect it throws (logged), or a load
   // still pending at the deadline declines like any other decline, and a
   // briefing abort settles this read with no late claim and no request.
-  if (registry.getStatus('nifc-fires') === 'ready') {
+  // The drawn layer generalizes its perimeters. Named areas use the service's full-detail match.
+  if (registry.getStatus('nifc-fires') === 'ready' && !hasOutline) {
     const fromCollection = await settleLazy(
-      () => nifcClaimFromLoadedCollection(requestBbox, context.placeGeometry),
+      () => nifcClaimFromLoadedCollection(requestBbox),
       signal,
       'NIFC loaded-perimeters read'
     );
@@ -1340,7 +1355,7 @@ export async function fetchNifcClaims(
         requestBbox,
         signal,
         async (piece, siblingSignal) => {
-          const envelope = serviceRectangle(piece).join(',');
+          const envelope = (hasOutline ? piece : serviceRectangle(piece)).join(',');
           const query = esriEnvelopeQuery(
             envelope,
             'attr_UniqueFireIdentifier,attr_IncidentName,attr_IncidentTypeCategory',
@@ -1357,27 +1372,27 @@ export async function fetchNifcClaims(
     ]);
     if (signal.aborted) return { claims: [], ok: false };
 
-    const pages = payloads.map(featuresOf);
-    const features = mergeByStableIdentifier(
-      pages,
-      (feature) => {
-        if (!isObject(feature) || !isObject(feature.properties)) return null;
-        const id = feature.properties.attr_UniqueFireIdentifier;
+    const pages = payloads.map(nifcAttributePage);
+    const records = mergeByStableIdentifier(
+      pages.map((page) => page.properties),
+      (properties) => {
+        const id = properties.attr_UniqueFireIdentifier;
         return typeof id === 'string' || typeof id === 'number' ? id : null;
       }
     );
-    // A page that came back full may have been cut at the cap; the sentence
-    // then reports the count as a lower bound rather than a total.
-    const truncated = pages.some((page) => page.length >= NIFC_AREA_QUERY_RECORD_CAP);
-    const incidentTypes = features.map((feature) =>
-      isObject(feature) && isObject(feature.properties)
-        ? feature.properties.attr_IncidentTypeCategory
-        : undefined
-    );
+    const truncated = pages.some((page) => page.truncated);
+    const incidentTypes = records.map((properties) => properties.attr_IncidentTypeCategory);
+    // An incomplete empty page cannot support an absence. Two whole concurrent
+    // queries that disagree about containment cannot support a paired count.
+    if ((truncated && records.length === 0 && onPlace === undefined) || (!truncated && onPlace !== undefined &&
+        onPlace > incidentTypes.filter((type) => classifyNifcIncidentType(type) === 'wildfire').length)) {
+      return { ok: true, partial: true, claims: [] };
+    }
     const text = buildNifcAreaPerimeterClaim(incidentTypes, { truncated, ...(onPlace === undefined ? {} : { onPlace }) });
     // Mapped incident perimeters and their count: directly observed.
     return {
       ok: true,
+      ...(truncated ? { partial: true } : {}),
       claims: [nifcAreaClaim(text, todayIso(), nifcPerimetersReading(incidentTypes, truncated, onPlace))]
     };
   } catch (err) {
@@ -1925,13 +1940,23 @@ const SPC_ABOUT_URL = 'https://www.spc.noaa.gov/misc/about.html';
 /** The issuer's Days 3-8 probability definition (verify-spc-nifc.md S20 quote). */
 const SPC_PROBABILISTIC_INFO_URL = 'https://www.spc.noaa.gov/misc/SPC_Fire_Probabilistic_Information.pdf';
 
-/** One SPC layer query's outcome: `ok: false` is a transport or envelope
- * failure (no claim is ever built from it); `ok: true, props: null` is a
- * legitimate empty result (the layer drew no area over the point). */
+/** A null properties value establishes an empty result only for a complete, successful query. */
 interface SpcLayerOutcome {
   readonly ok: boolean;
   readonly props: Record<string, unknown> | null;
+  readonly partial?: boolean;
   readonly err?: unknown;
+}
+
+const SPC_PROBABILITY_LABELS = ['Probability Too Low', '0.40', '0.70'] as const;
+
+function spcPointRank(props: Record<string, unknown>, outFields: string): number {
+  if (outFields === SPC_CATEGORICAL_OUT_FIELDS) {
+    const dn = typeof props.dn === 'number' || typeof props.dn === 'string' ? Number(props.dn) : NaN;
+    return SPC_FIREWX_CATEGORIES.findIndex((category) => category.dn === dn);
+  }
+  const label = typeof props.label === 'string' ? props.label.trim() : '';
+  return SPC_PROBABILITY_LABELS.findIndex((value) => value === label);
 }
 
 /**
@@ -1948,33 +1973,43 @@ async function fetchSpcLayerOutcome(
   lng: number,
   lat: number,
   signal: AbortSignal
-): Promise<SpcLayerOutcome> {
+): Promise<(now: number) => SpcLayerOutcome> {
   try {
     const url = `${base}/${layer}/query?${esriPointQuery(lng, lat, query.outFields).toString()}`;
     const json: unknown = await fetchJson(url, GEOJSON_ACCEPT, signal);
-    const f = featuresOf(json)[0] ?? null;
-    return { ok: true, props: isObject(f) && isObject(f.properties) ? f.properties : null };
+    const rows = featuresOf(json);
+    return (now) => readSpcLayerOutcome(json, rows, query.outFields, now);
   } catch (err) {
-    return { ok: false, props: null, err };
+    return () => ({ ok: false, props: null, err });
   }
 }
 
-/**
- * SPC's `YYYYMMDDHHMM` UTC field into epoch milliseconds, or null when the
- * field is missing or malformed. Mirrors `spcMomentUtc` in
- * `src/layers/spc-fire-weather.ts` (module-private there, and that file is a
- * different task's; kept as its own small parser here rather than imported).
- */
-function parseSpcMoment(value: unknown): number | null {
-  if (typeof value !== 'string' || !/^\d{12}$/.test(value)) return null;
-  const ms = Date.UTC(
-    Number(value.slice(0, 4)),
-    Number(value.slice(4, 6)) - 1,
-    Number(value.slice(6, 8)),
-    Number(value.slice(8, 10)),
-    Number(value.slice(10, 12))
-  );
-  return Number.isNaN(ms) ? null : ms;
+function readSpcLayerOutcome(json: unknown, rows: unknown[], outFields: string, now: number): SpcLayerOutcome {
+  if (!isObject(json) || json.type !== 'FeatureCollection') {
+    return { ok: true, props: null, partial: true };
+  }
+  const nested = isObject(json.properties) ? json.properties.exceededTransferLimit : undefined;
+  let partial = [json.exceededTransferLimit, nested].some((flag) => flag !== undefined && flag !== false);
+  let props: Record<string, unknown> | null = null;
+  let bestRank = -1;
+  for (const row of rows) {
+    if (!isObject(row) || row.type !== 'Feature' || !isObject(row.properties) || Array.isArray(row.properties)) {
+      partial = true;
+      continue;
+    }
+    const rank = spcPointRank(row.properties, outFields);
+    const expireMs = parseSpcMoment(row.properties.expire);
+    if (rank < 0 || (row.properties.expire != null && expireMs === null) || (expireMs !== null && expireMs <= now)) {
+      partial = true;
+      continue;
+    }
+    // Overlapping contours can both cover the point. Use the stronger reading.
+    if (rank > bestRank) {
+      props = row.properties;
+      bestRank = rank;
+    }
+  }
+  return { ok: true, props, partial };
 }
 
 /**
@@ -2008,23 +2043,7 @@ function spcCategoryWord(dn: number): string | null {
   return entry ? entry.label : null;
 }
 
-/**
- * One Day 1 or Day 2 categorical read, science verdict sentence shapes (a)
- * and (b) (section 4). `outcome.ok === false` (a failed query) yields no
- * claim at all here: the caller reports the day's absence from the cell
- * only through the lane's own failure note, never through this sentence
- * shape, so an outage can never read as an honest "no area is drawn".
- * `outcome.props === null` (the layer legitimately drew nothing here) is
- * the only path to the no-area sentence; a feature WITH an unrecognized or
- * malformed `dn` (F3: `null`, `''`, or any value not in
- * `SPC_FIREWX_CATEGORIES`) is dropped with a console warning instead,
- * never folded into "no area is drawn" (an area WAS returned) and never
- * printed as an invented "Category <n>" risk. One conflation remains and is
- * stated rather than hidden: `fetchSpcLayerOutcome` also folds a returned
- * feature whose `properties` is absent or not an object into `props: null`,
- * so such a feature would read as no area drawn; ArcGIS GeoJSON always
- * carries a properties object, so no live path reaches it.
- */
+/** One Day 1 or Day 2 categorical read, including the absence confirmed by a complete query. */
 function spcCategoricalClaim(
   day: 1 | 2,
   outcome: SpcLayerOutcome,
@@ -2034,6 +2053,7 @@ function spcCategoricalClaim(
   const product = `SPC Day ${day} Fire Weather Outlook`;
   const props = outcome.props;
   if (props === null) {
+    if (outcome.partial) return null;
     return makeClaim({
       text: `${product}: no Elevated, Critical, or Extremely Critical area is drawn over this point for this day.`,
       source,
@@ -2046,19 +2066,10 @@ function spcCategoricalClaim(
       reading: spcDaysReading([day])
     });
   }
-  // An issuance past its own expire time is not the near-term outlook: no claim, and the
-  // caller reads the day as unreadable (partial), as the map withholds it.
   const expireMs = parseSpcMoment(props.expire);
-  if (expireMs !== null && expireMs <= Date.now()) return null;
   const dn = typeof props.dn === 'number' ? props.dn : Number(props.dn);
-  const categoryWord = Number.isFinite(dn) ? spcCategoryWord(dn) : null;
-  if (categoryWord === null) {
-    console.warn(
-      `[impact] SPC Day ${day} outlook returned an unrecognized dn; dropped rather than invented.`,
-      props.dn
-    );
-    return null;
-  }
+  const categoryWord = spcCategoryWord(dn);
+  if (categoryWord === null) return null;
   const validMs = parseSpcMoment(props.valid);
   return makeClaim({
     text: `${product}: ${categoryWord} risk from wind and relative humidity at this point${spcValidityClause(validMs, expireMs)}`,
@@ -2127,10 +2138,9 @@ function joinDayList(days: readonly number[]): string {
  * metadata); a day with no drawn area says so honestly (never no data,
  * never unavailable), and the live undocumented "Probability Too Low" value
  * is stated as a DDM-convention reading, never as no data and never as an
- * invented risk category. A day whose own query failed contributes no claim
- * (never a false "no area" reading of an outage) and leaves the lane
- * partial; the whole lane reads unavailable naming the product only when
- * every one of the eight queries failed. This never speaks for the 2023 Wildfire Hazard Potential raster,
+ * invented risk category. An incomplete day leaves the lane partial when
+ * there are usable readings. The lane is unavailable when no day establishes
+ * a reading. This never speaks for the 2023 Wildfire Hazard Potential raster,
  * which is not a forecast and is not read here.
  */
 export async function fetchSpcFireOutlookClaims(
@@ -2141,7 +2151,7 @@ export async function fetchSpcFireOutlookClaims(
   const source = 'NOAA Storm Prediction Center';
   const base = URLS.spcFireWeatherOutlookMapServer;
 
-  const [day1, day2, ...probOutcomes] = await Promise.all([
+  const [readDay1, readDay2, ...readProbabilisticDays] = await Promise.all([
     fetchSpcLayerOutcome(base, SPC_CATEGORICAL_DAYS[0]!.layer, { outFields: SPC_CATEGORICAL_OUT_FIELDS }, lng, lat, signal),
     fetchSpcLayerOutcome(base, SPC_CATEGORICAL_DAYS[1]!.layer, { outFields: SPC_CATEGORICAL_OUT_FIELDS }, lng, lat, signal),
     ...SPC_PROBABILISTIC_DAYS.map(({ layer }) =>
@@ -2151,6 +2161,11 @@ export async function fetchSpcFireOutlookClaims(
 
   if (signal.aborted) return { claims: [], ok: false };
 
+  // A fast day's contour may expire while another day's request is still in flight.
+  const now = Date.now();
+  const day1 = readDay1(now);
+  const day2 = readDay2(now);
+  const probOutcomes = readProbabilisticDays.map((read) => read(now));
   const allOutcomes: readonly SpcLayerOutcome[] = [day1, day2, ...probOutcomes];
   // B7: the eight queries run on the briefing's signal, so a cancel never gets here
   // (the abort check above). One log per read: a timeout as a timeout, else the error.
@@ -2173,11 +2188,6 @@ export async function fetchSpcFireOutlookClaims(
   if (day1Claim) claims.push(day1Claim);
   const day2Claim = spcCategoricalClaim(2, day2, source);
   if (day2Claim) claims.push(day2Claim);
-  // S30D P3-TRUTH: a day that answered with a value this briefing cannot read
-  // (an unrecognized `dn` here, an unrecognized label below) is dropped
-  // rather than invented, and the read is then incomplete, like a failed day.
-  let unreadable = (day1.ok && !day1Claim) || (day2.ok && !day2Claim);
-
   const noFeatureDays: number[] = [];
   for (let i = 0; i < SPC_PROBABILISTIC_DAYS.length; i += 1) {
     const { day } = SPC_PROBABILISTIC_DAYS[i]!;
@@ -2187,15 +2197,10 @@ export async function fetchSpcFireOutlookClaims(
     if (!outcome.ok) continue;
     const props = outcome.props;
     if (props === null) {
-      noFeatureDays.push(day);
+      if (!outcome.partial) noFeatureDays.push(day);
       continue;
     }
-    // An issuance past its own expire time states nothing; the read is incomplete.
     const expireMs = parseSpcMoment(props.expire);
-    if (expireMs !== null && expireMs <= Date.now()) {
-      unreadable = true;
-      continue;
-    }
     const product = `SPC Day ${day} Fire Weather Outlook`;
     const label = typeof props.label === 'string' ? props.label.trim() : '';
     const issuedMs = parseSpcMoment(props.issue);
@@ -2237,16 +2242,6 @@ export async function fetchSpcFireOutlookClaims(
           reading: spcDaysReading([day], { probability: label })
         })
       );
-    } else {
-      // No verified sentence exists for any other label the service might
-      // send; dropped rather than invented, and never folded into the
-      // "no area" sentence below (an area WAS drawn here, just not one of
-      // the three verified values).
-      unreadable = true;
-      console.warn(
-        `[impact] SPC Day ${day} outlook returned an unrecognized label; dropped rather than invented.`,
-        label
-      );
     }
   }
 
@@ -2283,7 +2278,7 @@ export async function fetchSpcFireOutlookClaims(
   // (`fillCell` honours `partial`). No note rides with it yet: the tree has
   // no sentence for some SPC days failing (the whole-lane note above would be
   // false here), so the proposed text is in the P3-TRUTH report for the owner.
-  return { claims, ok: true, ...(unreadable || allOutcomes.some((o) => !o.ok) ? { partial: true } : {}) };
+  return { claims, ok: true, ...(allOutcomes.some((o) => !o.ok || o.partial) ? { partial: true } : {}) };
 }
 
 // ---------------------------------------------------------------------------

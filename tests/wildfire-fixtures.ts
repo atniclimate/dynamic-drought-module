@@ -16,10 +16,13 @@
  */
 
 import type { BrowserContext, Page, Route } from '@playwright/test';
+import type { MultiPolygon, Polygon } from 'geojson';
+import { pointInPolygonGeometry } from '../src/util/point-in-polygon';
+import { geometriesOverlap } from '../src/util/polygon-overlap';
 
 /** A small axis-aligned polygon seated in the PNW envelope. */
 export const PNW_POLYGON = (west: number, south: number) => ({
-  type: 'Polygon',
+  type: 'Polygon' as const,
   coordinates: [
     [
       [west, south],
@@ -178,7 +181,7 @@ export async function stubWildfireFeeds(page: Page): Promise<void> {
     });
   await page.route(
     (url) => url.href.includes('WFIGS_Interagency_Perimeters_Current'),
-    (route) => fulfillJson(route, NIFC_STUB)
+    (route) => fulfillNifcFeatures(route, NIFC_STUB.features)
   );
   // The BC perimeters beside them: the quiet table, so these feeds' counts stay NIFC's.
   await page.route(
@@ -237,33 +240,121 @@ interface NifcStubState {
 
 const nifcStubStates = new WeakMap<BrowserContext, NifcStubState>();
 
+/** Decode the spatial filters emitted by the app's WFIGS POSTs. */
+function nifcPostFilter(form: URLSearchParams): MultiPolygon | Polygon | [number, number] | null {
+  const geometry = form.get('geometry');
+  if (!geometry) return null;
+  switch (form.get('geometryType')) {
+    case 'esriGeometryPolygon': {
+      try {
+        const { rings } = JSON.parse(geometry) as { rings?: number[][][] };
+        if (!Array.isArray(rings) || !rings.length) return null;
+        const coordinates: MultiPolygon['coordinates'] = [];
+        // The app writes clockwise shells followed by their counterclockwise holes.
+        for (const ring of rings) {
+          if (!Array.isArray(ring) || ring.length < 4 || !ring.every((point) =>
+            Array.isArray(point) && point.length === 2 && point.every(Number.isFinite)
+          )) return null;
+          let area = 0;
+          for (const [index, [x, y]] of ring.entries()) {
+            const [nextX, nextY] = ring[(index + 1) % ring.length]!;
+            area += x! * nextY! - nextX! * y!;
+          }
+          if (area < 0 || coordinates.length === 0) coordinates.push([ring]);
+          else coordinates.at(-1)!.push(ring);
+        }
+        return { type: 'MultiPolygon', coordinates };
+      } catch {
+        return null;
+      }
+    }
+    case 'esriGeometryEnvelope': {
+      const [west, south, east, north, extra] = geometry.split(',').map(Number);
+      if (extra !== undefined || ![west, south, east, north].every(Number.isFinite)) return null;
+      return {
+        type: 'Polygon',
+        coordinates: [[[west!, south!], [east!, south!], [east!, north!], [west!, north!], [west!, south!]]]
+      };
+    }
+    case 'esriGeometryPoint': {
+      const [lng, lat, extra] = geometry.split(',').map(Number);
+      return extra === undefined && Number.isFinite(lng) && Number.isFinite(lat) ? [lng!, lat!] : null;
+    }
+    default:
+      return null;
+  }
+}
+
+export function matchingNifcPostFeatures<T extends { geometry: MultiPolygon | Polygon }>(
+  form: URLSearchParams,
+  features: readonly T[]
+): T[] | null {
+  const filter = nifcPostFilter(form);
+  if (!filter) return null;
+  return features.filter(({ geometry }) => Array.isArray(filter)
+    ? pointInPolygonGeometry(...filter, geometry)
+    : geometriesOverlap(geometry, filter));
+}
+
 /**
- * Sort one WFIGS request into the three kinds the app issues, or none.
+ * Serve the app's WFIGS feature and count queries and reject unknown forms.
  *
- * - `features`: a GET `/query?...f=geojson`. The perimeter layer's
- *   viewport read (src/layers/nifc-fires.ts `buildQueryUrl`) and the
- *   briefing's bounded area read (src/impact/sources.ts `fetchNifcClaims`)
- *   both have this shape; both are answered with `NIFC_STUB`, so a briefing
- *   reads the same two synthetic perimeters whether it took the layer's
- *   loaded-collection fast path or its own request.
- * - `count`: a POST `/query` whose form body asks `returnCountOnly=true`,
- *   the minimap's per-framing count (src/state/minimap-wildfire.ts
- *   `buildMinimapWildfireQueryBody`), answered `{ count: 0 }`: a SUCCESSFUL
- *   zero (DR-041 b), not an unavailable read.
- * - `rejected`: anything else, which the app does not issue today.
+ * GETs supply the viewport and briefing extent fixture. POSTs supply the
+ * minimap count, the briefing's outline matches, or paged place readings.
  */
-function classifyNifcRequest(route: Route): NifcStubAnswer {
+function classifyNifcRequest(route: Route, features: readonly { geometry: MultiPolygon | Polygon }[]): { answer: NifcStubAnswer; body?: unknown } {
   const request = route.request();
   const url = new URL(request.url());
-  if (!url.pathname.endsWith('/query')) return 'rejected';
-  if (request.method() === 'GET' && url.searchParams.get('f') === 'geojson') {
-    return 'features';
+  if (!url.pathname.endsWith('/query')) return { answer: 'rejected' };
+  const geojson = url.searchParams.get('f') === 'geojson';
+  if (request.method() === 'GET' && geojson) {
+    if (url.searchParams.get('returnGeometry') === 'false') {
+      const matches = matchingNifcPostFeatures(url.searchParams, features);
+      const cap = Number(url.searchParams.get('resultRecordCount'));
+      if (!matches || !Number.isInteger(cap) || cap <= 0) return { answer: 'rejected' };
+      return { answer: 'features', body: {
+        type: 'FeatureCollection',
+        features: matches.slice(0, cap).map((feature) => ({ ...feature, geometry: null })),
+        exceededTransferLimit: matches.length > cap
+      } };
+    }
+    return { answer: 'features', body: { type: 'FeatureCollection', features } };
   }
   if (request.method() === 'POST') {
     const form = new URLSearchParams(request.postData() ?? '');
-    if (form.get('returnCountOnly') === 'true') return 'count';
+    if (form.get('returnCountOnly') === 'true') return { answer: 'count' };
+    if (!geojson) return { answer: 'rejected' };
+    const offset = form.get('resultOffset');
+    const pageSize = form.get('resultRecordCount');
+    const hasPageSize = pageSize !== null && /^[1-9]\d*$/.test(pageSize);
+    const paged = form.get('returnGeometry') === 'true' && offset !== null && /^\d+$/.test(offset) && hasPageSize;
+    const outline = form.get('returnGeometry') === 'false' && form.get('geometryType') === 'esriGeometryPolygon' &&
+      offset === null && hasPageSize;
+    if (!paged && !outline) return { answer: 'rejected' };
+    const matches = matchingNifcPostFeatures(form, features);
+    if (!matches) return { answer: 'rejected' };
+    const start = Number(offset ?? 0);
+    const end = start + Number(pageSize);
+    const page = matches.slice(start, end).map((feature) => outline ? { ...feature, geometry: null } : feature);
+    return { answer: 'features', body: { type: 'FeatureCollection', features: page, exceededTransferLimit: end < matches.length } };
   }
-  return 'rejected';
+  return { answer: 'rejected' };
+}
+
+/** Serve the same records to the map, the place readings and the briefing. */
+export async function fulfillNifcFeatures(
+  route: Route,
+  features: readonly { geometry: MultiPolygon | Polygon }[],
+  onAnswer?: (answer: NifcStubAnswer) => void
+): Promise<void> {
+  const { answer, body } = classifyNifcRequest(route, features);
+  onAnswer?.(answer);
+  await route.fulfill({
+    status: answer === 'rejected' ? 400 : 200,
+    contentType: answer === 'features' ? 'application/geo+json' : 'application/json',
+    body: JSON.stringify(answer === 'features' ? body : answer === 'count' ? { count: 0 } :
+      { error: { code: 400, message: 'Unknown test WFIGS request' } })
+  });
 }
 
 /**
@@ -287,7 +378,7 @@ function classifyNifcRequest(route: Route): NifcStubAnswer {
  * to the network.)
  *
  * `fixture` is FAIL-CLOSED: every WFIGS request is answered here and never
- * reaches the network. The three kinds are in `classifyNifcRequest`; an
+ * reaches the network. `classifyNifcRequest` handles feature and count queries. An
  * unrecognised WFIGS request gets a 400 ArcGIS-style error envelope,
  * `Unknown test WFIGS request`, rather than a live answer. Every answered
  * request is appended to the log `nifcStubLog` reads.
@@ -317,32 +408,8 @@ export async function installDefaultNifcStub(page: Page, mode: NifcStubMode): Pr
         await route.fallback();
         return;
       }
-      const answer = classifyNifcRequest(route);
-      state.fulfilled.push({
-        method: route.request().method(),
-        url: route.request().url(),
-        answer
-      });
-      if (answer === 'features') {
-        await route.fulfill({
-          status: 200,
-          contentType: 'application/geo+json',
-          body: JSON.stringify(NIFC_STUB)
-        });
-        return;
-      }
-      if (answer === 'count') {
-        await route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify({ count: 0 })
-        });
-        return;
-      }
-      await route.fulfill({
-        status: 400,
-        contentType: 'application/json',
-        body: JSON.stringify({ error: { code: 400, message: 'Unknown test WFIGS request' } })
+      await fulfillNifcFeatures(route, NIFC_STUB.features, (answer) => {
+        state.fulfilled.push({ method: route.request().method(), url: route.request().url(), answer });
       });
     }
   );

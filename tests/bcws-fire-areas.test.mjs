@@ -98,6 +98,18 @@ test('the grouping Worker, and the clipping it carries, start only when a cross-
   assert.equal(loads, 0);
 });
 
+test('an oversized full-detail candidate stays unresolved without dispatching a grouping job', async () => {
+  const ring = fixture.nifc.geometry.type === 'Polygon' ? fixture.nifc.geometry.coordinates[0] : fixture.nifc.geometry.coordinates[0][0];
+  const oversized = { ...fixture.nifc, geometry: { type: 'Polygon', coordinates: [[
+    ...ring, ...Array(areas.FIRE_AREA_JOB_LIMITS.fingerprint.geometry.maxVertices).fill(ring[0])
+  ]] } };
+  let dispatched = false;
+  const result = await areas.groupFireAreas([fixture.bcws], [oversized], () => { dispatched = true; });
+  assert.equal(result.status, 'unavailable');
+  assert.equal(result.unresolved.size, 2);
+  assert.equal(dispatched, false);
+});
+
 test('a failed grouping job is unavailable, never "no overlap": its candidates count once per agency and are named unresolved', async () => {
   const failed = await areas.groupFireAreas([fixture.bcws], [fixture.nifc], async () => { throw new Error('worker failed'); });
   assert.equal(failed.status, 'unavailable');

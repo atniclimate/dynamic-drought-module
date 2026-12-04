@@ -371,7 +371,8 @@ test('an area read the service cut at its transfer limit names no class and no a
 
 test('an outline the service cannot take keeps the point read, stated as a point', async () => {
   const unwrapped = { type: 'Polygon', coordinates: [[[179, 51], [181, 51], [181, 52], [179, 52], [179, 51]]] };
-  for (const outline of [unwrapped, { type: 'Point', coordinates: [-110, 46] }, null]) {
+  const wrapped = { type: 'Polygon', coordinates: [[[179, 51], [-179, 51], [-179, 52], [179, 52], [179, 51]]] };
+  for (const outline of [unwrapped, wrapped, { type: 'Point', coordinates: [-110, 46] }, null]) {
     const requests = [];
     await withFetch((url, init) => {
       requests.push(init?.method ?? 'GET');
@@ -1024,8 +1025,7 @@ test('a held CPC outlook chunk settles the cell unavailable with no sentence at 
   }
 });
 
-/** SPC Day 1-8 answer: `layers` maps a layer id to a feature's properties
- * or an HTTP status; every other layer answers an empty collection. */
+/** SPC Day 1-8 answer: each layer can supply properties, an HTTP status, or a raw reply function. */
 function spcAnswer(layers) {
   return (url) => {
     if (!url.includes('/SPC_firewx/MapServer/')) {
@@ -1034,6 +1034,7 @@ function spcAnswer(layers) {
     const layer = /\/MapServer\/(\d+)\/query/.exec(url)?.[1];
     const reply = layers[layer];
     if (typeof reply === 'number') return jsonResponse({ message: 'stubbed failure' }, reply);
+    if (typeof reply === 'function') return jsonResponse(reply());
     return jsonResponse(collection(reply ? [feature(reply)] : []));
   };
 }
@@ -1123,6 +1124,75 @@ test('an SPC read with every day answering stays live', async () => {
   const cell = settledCell('nearTerm', 'fire', [['spcFireOutlook', result]]);
   assert.equal(cell.status, 'ready');
   assert.equal(cell.note, undefined);
+});
+
+test('SPC ranks overlapping contours at the time the briefing can publish them', async (t) => {
+  let now = Date.parse('2026-09-10T11:59:00Z');
+  t.mock.method(Date, 'now', () => now);
+  let releaseDayTwo;
+  const dayTwo = new Promise((resolve) => { releaseDayTwo = resolve; });
+  const answer = spcAnswer({
+    1: () => collection([
+      feature({ dn: 10, expire: '202609101200' }),
+      feature({ dn: 8, expire: '202609101300' })
+    ])
+  });
+  const pending = withFetch(
+    (url) => url.includes('/SPC_firewx/MapServer/4/query') ? dayTwo : answer(url),
+    () => sources.fetchSpcFireOutlookClaims(place(-120.6, 47.5), signal())
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  now += 60_000;
+  releaseDayTwo(jsonResponse(collection([])));
+  const result = await pending;
+  const dayOne = result.claims.find(({ text }) => text.startsWith('SPC Day 1 '));
+  assert.equal(dayOne?.reading?.category, 8);
+  assert.equal(result.partial, true);
+});
+
+test('SPC only reports absence for complete collections with no features', async () => {
+  const incomplete = {
+    1: () => collection([null]),
+    4: () => collection([{ type: 'Feature', geometry: null }]),
+    8: () => ({ ...collection([]), exceededTransferLimit: true }),
+    11: () => ({ ...collection([]), properties: { exceededTransferLimit: true } }),
+    14: () => ({ ...collection([]), exceededTransferLimit: 'false' }),
+    17: () => ({ features: [] })
+  };
+  const read = (layers) => withFetch(
+    spcAnswer(layers),
+    () => sources.fetchSpcFireOutlookClaims(place(-120.6, 47.5), signal())
+  );
+  const result = await read(incomplete);
+  assert.equal(result.partial, true);
+  assert.deepEqual(result.claims.map((claim) => claim.reading.days), [[7, 8]]);
+
+  const unavailable = await read({ ...incomplete, 20: incomplete[8], 23: incomplete[8] });
+  assert.equal(unavailable.ok, false);
+  assert.deepEqual(unavailable.claims, []);
+});
+
+test('SPC retains the strongest current rows from overlapping and incomplete replies', async () => {
+  const result = await withFetch(
+    spcAnswer({
+      1: () => collection([
+        null,
+        feature({ dn: 5 }),
+        feature({ dn: 10, expire: '200001010000' }),
+        feature({ dn: 10, expire: '209913011200' }),
+        feature({ dn: 8, valid: '209602291200', expire: '209909101200' })
+      ]),
+      8: () => ({
+        ...collection([feature({ label: '0.40' }), feature({ label: '0.70' })]),
+        properties: { exceededTransferLimit: true }
+      })
+    }),
+    () => sources.fetchSpcFireOutlookClaims(place(-120.6, 47.5), signal())
+  );
+  assert.equal(result.partial, true);
+  assert.equal(result.claims[0].reading.category, 8);
+  assert.equal(result.claims[0].reading.window.from, Date.UTC(2096, 1, 29, 12));
+  assert.equal(result.claims[2].reading.probability, '0.70');
 });
 
 // ---------------------------------------------------------------------------
@@ -1634,16 +1704,49 @@ test('a place with an outline asks the service which wildfires meet it; a failed
   const failed = (await read(() => jsonResponse({ message: 'down' }, 503))).claims[0];
   assert.equal('onPlace' in failed.reading, false);
   assert.equal(failed.text, buildNifcAreaPerimeterClaim(['WF', 'WF', 'WF']));
+  const limited = (await read(() => jsonResponse({ ...collection([wildfire('B', null)]), exceededTransferLimit: true }))).claims[0];
+  assert.equal('onPlace' in limited.reading, false);
 });
 
-test('a loaded perimeter in the box but off the place is counted in the box and not on the place', async () => {
+test('the wider NIFC query keeps incomplete positives as lower bounds and cannot issue an incomplete all-clear', async () => {
+  const read = (body) => withFetch(() => jsonResponse(body), () =>
+    sources.fetchNifcClaims(place(-120, 47.5, FIRE_BOX), signal()));
+  for (const flags of [{ exceededTransferLimit: true }, { properties: { exceededTransferLimit: true } }]) {
+    const positive = await read({ ...collection([wildfire('A', null)]), ...flags });
+    assert.equal(positive.partial, true);
+    assert.equal(positive.claims[0].reading.lowerBound, true);
+    assert.match(positive.claims[0].text, /lower bound/);
+    const empty = await read({ ...collection([]), ...flags });
+    assert.equal(empty.partial, true);
+    assert.deepEqual(empty.claims, []);
+  }
+  for (const malformed of [{ features: [] }, collection([feature({})]), { ...collection([]), exceededTransferLimit: 'yes' }]) {
+    const result = await read(malformed);
+    assert.equal(result.ok, false);
+    assert.deepEqual(result.claims, []);
+  }
+  const outlineOnly = await withFetch((_url, init) => jsonResponse(init?.method === 'POST'
+    ? collection([wildfire('A', null)]) : { ...collection([]), exceededTransferLimit: true }),
+  () => sources.fetchNifcClaims(outlinedPlace, signal()));
+  assert.equal(outlineOnly.partial, true);
+  assert.equal(outlineOnly.claims[0].reading.onPlace, 1);
+  assert.match(outlineOnly.claims[0].text, /1 current mapped NIFC wildfire perimeter intersects this place's mapped boundary/);
+  assert.match(outlineOnly.claims[0].text, /did not return a complete count/);
+});
+
+test('a named outline obtains the on-place count from the service even with generalized perimeters loaded', async () => {
   registry.setStatus('nifc-fires', 'ready');
   globalThis.__p3truthLoadedNifc = { collection: collection([wildfire('DIAG-1', DIAGONAL)]), envelope: null, fetchedAt: Date.now() };
   try {
+    const methods = [];
     const result = await withFetch(
-      () => jsonResponse({ message: 'no network expected' }, 599),
+      (_url, init) => {
+        methods.push(init?.method ?? 'GET');
+        return jsonResponse(collection(init?.method === 'POST' ? [] : [wildfire('DIAG-1', DIAGONAL)]));
+      },
       () => sources.fetchNifcClaims(outlinedPlace, signal())
     );
+    assert.deepEqual(methods.sort(), ['GET', 'POST']);
     assert.equal(result.claims[0].reading.wildfire, 1);
     assert.equal(result.claims[0].reading.onPlace, 0);
     assert.equal(
@@ -1672,6 +1775,30 @@ test('a loaded perimeter in the box but off the place is counted in the box and 
     delete globalThis.__p3truthLoadedNifc;
     registry.setStatus('nifc-fires', 'loading');
   }
+});
+
+test('NIFC preserves precise outline vertices, holes and seam-split islands', () => {
+  const east = [[179, 40], [179.9, 40], [179.9, 41], [179, 41], [179, 40]];
+  const hole = [[179.1, 40.1], [179.2, 40.1], [179.2, 40.2], [179.1, 40.1]];
+  // All of this island's vertices would coincide at four decimal places.
+  const west = [[-179, 40], [-178.99999, 40], [-179, 40.00001], [-179, 40]];
+  const geometry = { type: 'MultiPolygon', coordinates: [[east, hole], [west]] };
+  const { rings } = JSON.parse(sources.esriPlacePolygon(geometry, true));
+  assert.deepEqual(rings, [[...east].reverse(), hole, [...west].reverse()]);
+  assert.equal(sources.esriPlacePolygon({
+    type: 'Polygon', coordinates: [[[179, 40], [-179, 40], [-179, 41], [179, 40]]]
+  }, true), null);
+});
+
+test('NIFC omits the on-place count when only a simplified outline fits', async () => {
+  const methods = [];
+  const result = await withFetch((_url, init) => {
+    methods.push(init?.method ?? 'GET');
+    return jsonResponse(collection([wildfire('A', null)]));
+  }, () => sources.fetchNifcClaims({ ...outlinedPlace, placeGeometry: circle(40000, 0.0001) }, signal()));
+  assert.deepEqual(methods, ['GET']);
+  assert.equal(result.claims[0].reading.wildfire, 1);
+  assert.equal('onPlace' in result.claims[0].reading, false);
 });
 
 // ---------------------------------------------------------------------------

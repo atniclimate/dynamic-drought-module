@@ -244,6 +244,8 @@ export function parseMapPayload(json: unknown, events: readonly string[]): NwsMa
   ) {
     return null;
   }
+  const nestedTransferLimit = isObject(json.properties) ? json.properties.exceededTransferLimit : undefined;
+  if (nestedTransferLimit !== undefined && typeof nestedTransferLimit !== 'boolean') return null;
 
   const held: HeldAlert[] = [];
   for (const candidate of json.features) {
@@ -286,7 +288,7 @@ export function parseMapPayload(json: unknown, events: readonly string[]): NwsMa
 
   return {
     held,
-    truncated: json.exceededTransferLimit === true
+    truncated: json.exceededTransferLimit === true || nestedTransferLimit === true
   };
 }
 
@@ -294,11 +296,20 @@ function activeAlertsAt(now: number): HeldAlert[] {
   return snapshotAlerts.filter(({ expiresAt }) => expiresAt > now);
 }
 
-/** The map's form of the shape: the geometry is the feature's, the other four fields its properties. */
+/** Reuse only the heat/fire set whose own successful read is still current. */
+export function currentHeatFireSnapshot(): { held: readonly HeldAlert[]; asOf: number } | null {
+  if (snapshotSet !== HEAT_FIRE_ALERTS || snapshotTruncated || snapshotAsOf === null ||
+      Date.now() - snapshotAsOf >= REFRESH_INTERVAL_MS) return null;
+  return { held: snapshotAlerts, asOf: snapshotAsOf };
+}
+
+/** The map's form of the shape, including the expiry used by place readings. */
 function featureCollection(held: readonly HeldAlert[]): FeatureCollection<NwsAlertGeometry> {
   return {
     type: 'FeatureCollection',
-    features: held.map(({ alert: { geometry, ...properties } }) => ({ type: 'Feature', geometry, properties }))
+    features: held.map(({ alert: { geometry, ...properties }, expiresAt }) => ({
+      type: 'Feature', geometry, properties: { ...properties, expiresAt }
+    }))
   };
 }
 

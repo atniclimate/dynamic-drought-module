@@ -174,6 +174,20 @@ export async function groupFireAreas(
   const candidates = new Set(rows.flatMap((row) => fireRecordKey(row.issuer, row.feature.properties) ?? []));
   let result: PerimeterJobResult;
   try {
+    let totalVertices = 0;
+    for (const { feature } of rows) {
+      const geometry = feature.geometry;
+      const polygons = geometry?.type === 'Polygon' ? [geometry.coordinates] :
+        geometry?.type === 'MultiPolygon' ? geometry.coordinates : [];
+      let vertices = 0;
+      for (const polygon of polygons) for (const ring of polygon) vertices += ring.length;
+      totalVertices += vertices;
+      if (vertices > FIRE_AREA_JOB_LIMITS.fingerprint.geometry.maxVertices || totalVertices > FIRE_AREA_JOB_LIMITS.maxTotalVertices) {
+        // A full-detail candidate can exceed the Worker's allowance on its own.
+        // Decline here before copying its geometry into a string on the UI thread.
+        throw new RangeError('Perimeter vertex allowance exceeded.');
+      }
+    }
     result = await run(JSON.stringify(rows.map((row) => ({ issuer: row.issuer, geometry: row.feature.geometry, properties: row.feature.properties }))));
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') throw error;
