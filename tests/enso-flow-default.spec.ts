@@ -190,16 +190,15 @@ test.describe('E2-4 routine boots hold the motion loop', () => {
     await expect(panel(page)).toHaveAttribute('data-flow-motion', 'paused');
     await expect(panel(page)).toHaveAttribute('data-flow-form', 'still');
     expect(await page.evaluate((key) => window.sessionStorage.getItem(key), FLOW_MOTION_STORAGE_KEY)).toBe('paused');
-    // No continuous repaint, so MapLibre settles and a spec that waits on idle does not hang.
-    const rendersOver = (ms: number): Promise<number> => page.evaluate(async (windowMs) => {
+    await expect(panel(page)).toHaveAttribute('data-flow-renders', /^[1-9]\d*$/);
+    // Startup work can render in bursts. Require a full quiet window after the view draws.
+    await expect.poll(() => page.evaluate(async () => {
       const node = document.querySelector<HTMLElement>('.enso-flow');
-      const read = (): number => Number(node?.dataset['flowRenders'] ?? 0);
+      const read = (): number => Number(node?.dataset['flowRenders']);
       const before = read();
-      await new Promise((resolve) => setTimeout(resolve, windowMs));
+      await new Promise((resolve) => setTimeout(resolve, 1500));
       return read() - before;
-    }, ms);
-    await expect.poll(() => rendersOver(500), { timeout: 15_000 }).toBe(0);
-    expect(await rendersOver(1500), 'MapLibre renders in 1.5 s with the loop held').toBe(0);
+    }), { message: 'MapLibre renders in 1.5 s with the loop held', timeout: 15_000 }).toBe(0);
   });
 
   test('under reduced motion the hold seeds nothing and the loop still reads reduced', async ({ page }) => {
