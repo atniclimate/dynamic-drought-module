@@ -77,9 +77,9 @@ export const EVIDENCE_PRESENTATION: Readonly<Record<EvidenceClass, EvidencePrese
  * have). `classified` is not named in the R3 ruling; it renders `observed`
  * by the same reasoning the badge tone already gives it: an issuer's own
  * classification of a currently valid state (HeatRisk's 0-4 class), not a
- * forecast. `modeled` and `modeled-analysis` are unused by any claim as of
- * this ruling; both render `outlook`, matching their existing tone, because
- * a model output is exactly the forward-looking case the tag exists to mark.
+ * forecast. `modeled-analysis` renders `observed` because it describes
+ * conditions during an elapsed or current period. The badge still identifies
+ * the reading as a modeled analysis. `modeled` keeps the `outlook` default.
  *
  * A claim whose text would be misdescribed by its class's tag renders none
  * (R3's escape hatch) rather than take this table's default. The 2026-09-07
@@ -99,7 +99,7 @@ export const CLAIM_REGISTER_TAG: Readonly<Record<EvidenceClass, 'observed' | 'ou
   observed: 'observed',
   analyzed: 'observed',
   classified: 'observed',
-  'modeled-analysis': 'outlook',
+  'modeled-analysis': 'observed',
   modeled: 'outlook',
   derived: 'observed',
   outlook: 'outlook'

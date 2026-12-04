@@ -83,7 +83,7 @@ test.describe('rendered briefing under the contract', () => {
 
     // The ENSO tilt (from the bundled snapshot) is derived, dated by the
     // snapshot's retrieval date.
-    const ensoClaim = panel.locator('.impact-claim', { hasText: 'Relative Oceanic Nino Index' });
+    const ensoClaim = panel.locator('.impact-claim', { hasText: 'Relative Oceanic Niño Index' });
     await expect(ensoClaim.first()).toBeVisible({ timeout: 15_000 });
     await expect(ensoClaim.first().locator('.impact-claim-badge')).toHaveText('Derived');
     // U-ENSO-REPAIR (2026-07-27) added per-index upstream publication dates, so

@@ -25,6 +25,8 @@ const cog = await import('../src/util/cog.ts');
 const read = await import('../src/util/live-fuel-moisture-read.ts');
 const impact = await import('../src/impact/live-fuel-moisture.ts');
 const config = await import('../src/config/live-fuel-moisture.ts');
+const { claimRegisterTag } = await import('../src/impact/evidence.ts');
+const { PRODUCTS } = await import('../src/config/products.ts');
 
 const BASE = 'https://valpamp.github.io/eosial-lfmc-data/';
 const LIMITS = { timeoutMs: 2_000, maxHeaderBytes: 65_536, maxTileBytes: 65_536 };
@@ -291,6 +293,8 @@ test('the briefing states the newest comparable map, an earlier one beside it, a
     'it was about 96. Lower values mean drier living plants.');
   assert.equal(claim.evidence, 'modeled-analysis');
   assert.equal(claim.product, 'live-fuel-moisture');
+  assert.equal(claimRegisterTag(claim), 'observed');
+  assert.equal(PRODUCTS[claim.product].clock.register, claimRegisterTag(claim));
   assert.deepEqual(claim.dates, { valid: '2026-10-23', retrieved: '2026-11-21' });
   assert.match(claim.support.effective, /^median of the 98 cells with a value, of 100 read, each about 400 m wide; computed by DDM from EOSIAL Laboratory maps$/);
   assert.match(claim.chartSvg, /Live fuel moisture across Example Reservation, median percent of dry mass, Sep 30 to Oct 23, 2026/);

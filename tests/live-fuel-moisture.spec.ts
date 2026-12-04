@@ -23,7 +23,7 @@ test('an address that names the layer under another mode is read without it and 
 });
 
 test('the Layers studio offers the row in Wildfire and not in Drought; turning it on reads the maps and keeps Wildfire pressed', async ({ page }) => {
-  await gotoApp(page, '?view=brief');
+  await gotoApp(page, '?region=washington_state&view=brief');
   await page.locator('#layers-studio-entry').click();
   await expect(page.locator(STUDIO)).toBeVisible();
   // Drought: the studio lists every other condition layer, and not this one.
@@ -31,7 +31,10 @@ test('the Layers studio offers the row in Wildfire and not in Drought; turning i
   await expect(row(page)).toHaveCount(0);
 
   lfmcStub(page).arm = OVER_WASHINGTON;
-  await gotoApp(page, '?cluster=wildfire&region=washington_state&view=brief');
+  await page.locator(STUDIO).locator('.layers-studio-back').click();
+  const wildfire = page.locator('.shell-cluster-btn[data-cluster="wildfire"]');
+  await wildfire.click();
+  await expect(wildfire).toHaveAttribute('aria-pressed', 'true');
   await page.locator('#layers-studio-entry').click();
   await expect(page.locator(STUDIO)).toBeVisible();
   await row(page).check();
@@ -44,6 +47,7 @@ test('the Layers studio offers the row in Wildfire and not in Drought; turning i
   expect(rasterReads.length).toBeGreaterThan(0);
   expect(rasterReads.every((entry) => /^bytes=\d+-\d+$/.test(entry.range ?? ''))).toBe(true);
   // Wildfire plus its optional layer is still Wildfire.
+  await expect(wildfire).toHaveAttribute('aria-pressed', 'true');
   expect(new URL(page.url()).searchParams.get('cluster')).toBe('wildfire');
 });
 

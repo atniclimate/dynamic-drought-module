@@ -26,6 +26,7 @@ import {
   LFMC_ISSUER_TICKS,
   LFMC_TEXT
 } from '../config/live-fuel-moisture';
+import { PRODUCTS } from '../config/products';
 import { BOTTOM_STACK_IDS, firstLayerIdAbove } from '../map/layer-order';
 import { registry } from '../state/registry';
 import { LEGEND_ORDER, hideLegend, renderSwatchLegend, showLegend } from '../ui/legend-registry';
@@ -227,8 +228,7 @@ export async function activate(map: MapLibreMap, activation?: LayerActivation): 
       asOf: lfmcDateSpan(start, endExclusive),
       headline: lfmcDateSpan(start, endExclusive),
       detail: `${LFMC_TEXT.name} · ${LFMC_TEXT.issuer} · ${LFMC_TEXT.stampDetail}`,
-      // Model-borne, so never the observed register (src/impact/evidence.ts, CLAIM_REGISTER_TAG).
-      register: 'outlook'
+      register: PRODUCTS[KEY].clock.register
     }
   });
   showLegend(KEY, { order: LEGEND_ORDER.surface, render: renderFlatLegend });

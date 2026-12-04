@@ -57,12 +57,12 @@ test.describe('DDM-P2-T07: SHELL_HAZARD_KEY maps every cluster to exactly one br
   });
 });
 
-/** Every evidence class a claim in this app is built with as of this ruling
- * (src/impact/evidence.ts: modeled and modeled-analysis are unused). */
+/** Evidence classes used to build claims in the app. */
 const USED_EVIDENCE: readonly EvidenceClass[] = [
   'observed',
   'analyzed',
   'classified',
+  'modeled-analysis',
   'derived',
   'outlook'
 ];

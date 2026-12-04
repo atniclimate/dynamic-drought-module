@@ -338,10 +338,8 @@ export const PRODUCTS: Readonly<Record<ProductKey, ProductDef>> = Object.freeze(
     clock: { register: 'observed', cadence: 'every 15 minutes' }
   },
   // Live fuel moisture (src/config/live-fuel-moisture.ts): a modelled estimate
-  // of conditions in a past eight-day window. Its claims are modelled analysis,
-  // whose register is outlook by the class rule (src/impact/evidence.ts: nothing
-  // model-borne wears the observed register), and the layer's time statement
-  // uses the same register so the two never disagree. Its address is kept
+  // of conditions in a past eight-day window. The briefing's modeled analysis
+  // and the layer's time statement use the observed register. Its address is
   // outside the URLS catalog (see that file), hence no endpoint key. The
   // publisher states no update schedule; the maps seen so far were published
   // by hand.
@@ -351,7 +349,7 @@ export const PRODUCTS: Readonly<Record<ProductKey, ProductDef>> = Object.freeze(
     endpointKey: null,
     layerKey: 'live-fuel-moisture',
     lane: 'liveFuelMoisture',
-    clock: { register: 'outlook', cadence: 'eight-day composites, no stated schedule' }
+    clock: { register: 'observed', cadence: 'eight-day composites, no stated schedule' }
   },
   'nws-alerts': {
     key: 'nws-alerts',
