@@ -14,8 +14,8 @@
  * actually touch the place.
  *
  * Pure and dependency-free (no MapLibre), a deliberate sibling of
- * `src/util/point-in-polygon.ts`, whose even-odd `pointInPolygonGeometry` this
- * composes rather than reimplements. That keeps the hole semantics identical
+ * `src/util/point-in-polygon.ts`, whose ring preparation and even-odd test this
+ * shares. That keeps the hole semantics identical
  * across both tests and keeps this unit-testable in Node (the `verify:pure`
  * lane) without a browser or a map.
  *
@@ -26,9 +26,9 @@
  * overlap with no vertex of either inside the other and the vertex tests alone
  * would answer false).
  *
- * Coordinates are WGS 84 `[lng, lat]`, and this is antimeridian-naive in the
- * same way and for the same reason `point-in-polygon.ts` and `geometryBbox` in
- * `src/impact/context.ts` are.
+ * Coordinates are WGS 84 `[lng, lat]`. Each component has a continuous
+ * longitude frame. Compare components at each whole-turn offset where their
+ * boxes meet, keeping their holes in the same frame as their exterior.
  *
  * COST. Bounding-box rejection runs first at whole-geometry level and again
  * per ring pair, so the common answers (clearly apart, clearly overlapping)
@@ -42,17 +42,13 @@
  * without measuring it first.
  */
 
-import type { Geometry, Position } from 'geojson';
+import type { Geometry, MultiPolygon, Polygon, Position } from 'geojson';
 
-import { pointInPolygonGeometry } from './point-in-polygon';
+import { continuousPolygon, pointInContinuousPolygon } from './point-in-polygon';
 
-/** A closed ring plus the box that contains it, computed once per ring. */
-interface BoxedRing {
+/** A ring plus the box that contains it, computed once per ring. */
+interface BoxedRing extends Box {
   readonly ring: readonly Position[];
-  readonly west: number;
-  readonly south: number;
-  readonly east: number;
-  readonly north: number;
 }
 
 /** West, south, east, north. Infinities when there is nothing to bound. */
@@ -63,48 +59,65 @@ interface Box {
   readonly north: number;
 }
 
-/**
- * Every ring of a Polygon or MultiPolygon, outer rings and holes alike, each
- * carrying its own box. Any other geometry type (Point, LineString,
- * GeometryCollection, null) yields nothing: those are not areal and cannot
- * overlap an area, which is the same rule `flattenLngLat` applies in
- * `popup-conditions.ts` before it builds a box at all.
- */
-function boxedRings(geometry: Geometry | null | undefined): BoxedRing[] {
-  if (!geometry) return [];
-  const rings: Position[][] = [];
-  if (geometry.type === 'Polygon') {
-    rings.push(...geometry.coordinates);
-  } else if (geometry.type === 'MultiPolygon') {
-    for (const polygon of geometry.coordinates) rings.push(...polygon);
-  } else {
-    return [];
-  }
+interface BoxedPolygon extends Box {
+  readonly rings: Position[][];
+  readonly boxed: BoxedRing[];
+}
 
-  const boxed: BoxedRing[] = [];
-  for (const ring of rings) {
-    if (ring.length < 2) continue;
-    let west = Infinity;
-    let south = Infinity;
-    let east = -Infinity;
-    let north = -Infinity;
-    for (const position of ring) {
-      const lng = position[0];
-      const lat = position[1];
-      if (lng === undefined || lat === undefined) continue;
-      if (lng < west) west = lng;
-      if (lng > east) east = lng;
-      if (lat < south) south = lat;
-      if (lat > north) north = lat;
-    }
-    if (![west, south, east, north].every(Number.isFinite)) continue;
-    boxed.push({ ring, west, south, east, north });
+function boxRing(ring: Position[]): BoxedRing | null {
+  if (ring.length < 3) return null;
+  const first = ring[0]?.[0];
+  const last = ring[ring.length - 1]?.[0];
+  if (first === undefined || last === undefined || Math.abs(first - last) > 180) return null;
+  let west = Infinity;
+  let south = Infinity;
+  let east = -Infinity;
+  let north = -Infinity;
+  for (const [lng, lat] of ring) {
+    if (lng === undefined || lat === undefined || !Number.isFinite(lng) || !Number.isFinite(lat)) return null;
+    if (lng < west) west = lng;
+    if (lng > east) east = lng;
+    if (lat < south) south = lat;
+    if (lat > north) north = lat;
   }
-  return boxed;
+  // A ring winding through a whole turn has no unambiguous planar interior.
+  if (east - west >= 360 || east === west || north === south) return null;
+  return { ring, west, south, east, north };
+}
+
+function boxedPolygons(geometry: Geometry): BoxedPolygon[] {
+  const polygons = geometry.type === 'Polygon' ? [geometry.coordinates]
+    : geometry.type === 'MultiPolygon' ? geometry.coordinates : [];
+  const result: BoxedPolygon[] = [];
+  for (const coordinates of polygons) {
+    const { rings } = continuousPolygon(coordinates);
+    const boxed = rings.map(boxRing).filter((ring) => ring !== null);
+    if (boxed.length !== rings.length) continue;
+    const box = unionBox(boxed);
+    if (box) result.push({ ...box, rings, boxed });
+  }
+  return result;
+}
+
+/** Vertex cost for exact service-envelope filtering, or zero if a component cannot be compared. */
+export function overlapVertexCount(geometry: Polygon | MultiPolygon): number {
+  const polygons = geometry.type === 'Polygon' ? [geometry.coordinates] : geometry.coordinates;
+  let count = 0;
+  for (const rings of polygons) {
+    for (const ring of rings) {
+      const first = ring[0];
+      const last = ring.at(-1);
+      if (ring.length < 4 || first?.[0] !== last?.[0] || first?.[1] !== last?.[1] ||
+          ring.some(([lng, lat]) => !Number.isFinite(lng) || !Number.isFinite(lat) ||
+            Math.abs(lng!) > 180 || Math.abs(lat!) > 90)) return 0;
+      count += ring.length;
+    }
+  }
+  return boxedPolygons(geometry).length === polygons.length ? count : 0;
 }
 
 /** The box containing every ring given, or null when there are none. */
-function unionBox(rings: readonly BoxedRing[]): Box | null {
+function unionBox(rings: readonly Box[]): Box | null {
   if (rings.length === 0) return null;
   let west = Infinity;
   let south = Infinity;
@@ -120,8 +133,8 @@ function unionBox(rings: readonly BoxedRing[]): Box | null {
 }
 
 /** Whether two boxes share any area, edges and corners counting as shared. */
-function boxesOverlap(a: Box, b: Box): boolean {
-  return a.west <= b.east && b.west <= a.east && a.south <= b.north && b.south <= a.north;
+function boxesOverlap(a: Box, b: Box, shift: number): boolean {
+  return a.west <= b.east + shift && b.west + shift <= a.east && a.south <= b.north && b.south <= a.north;
 }
 
 /** Whether a point lies within a box, edges counting as within. */
@@ -200,8 +213,8 @@ function segmentsIntersect(
 }
 
 /** Whether any edge of ring `a` touches any edge of ring `b`. */
-function ringsCross(a: BoxedRing, b: BoxedRing): boolean {
-  if (!boxesOverlap(a, b)) return false;
+function ringsCross(a: BoxedRing, b: BoxedRing, shift: number): boolean {
+  if (!boxesOverlap(a, b, shift)) return false;
   const ra = a.ring;
   const rb = b.ring;
   for (let i = 0, j = ra.length - 1; i < ra.length; j = i++) {
@@ -221,7 +234,7 @@ function ringsCross(a: BoxedRing, b: BoxedRing): boolean {
     const eEast = Math.max(a1x, a2x);
     const eSouth = Math.min(a1y, a2y);
     const eNorth = Math.max(a1y, a2y);
-    if (eWest > b.east || eEast < b.west || eSouth > b.north || eNorth < b.south) continue;
+    if (eWest > b.east + shift || eEast < b.west + shift || eSouth > b.north || eNorth < b.south) continue;
 
     for (let m = 0, n = rb.length - 1; m < rb.length; n = m++) {
       const b1 = rb[n];
@@ -234,33 +247,42 @@ function ringsCross(a: BoxedRing, b: BoxedRing): boolean {
       if (b1x === undefined || b1y === undefined || b2x === undefined || b2y === undefined) {
         continue;
       }
-      if (segmentsIntersect(a1x, a1y, a2x, a2y, b1x, b1y, b2x, b2y)) return true;
+      if (segmentsIntersect(a1x, a1y, a2x, a2y, b1x + shift, b1y, b2x + shift, b2y)) return true;
     }
   }
   return false;
 }
 
 /**
- * Whether any vertex of `rings` lies inside `geometry`. The box is the caller's
- * union box for `geometry`, used to reject vertices before paying for a
- * ray cast against every ring.
+ * Whether any vertex of `source` lies inside `target` after shifting the
+ * source into the target's longitude frame.
  */
-function anyVertexInside(
-  rings: readonly BoxedRing[],
-  box: Box,
-  geometry: Geometry
-): boolean {
-  for (const r of rings) {
-    if (!boxesOverlap(r, box)) continue;
+function anyVertexInside(source: BoxedPolygon, target: BoxedPolygon, shift: number): boolean {
+  for (const r of source.boxed) {
+    if (!boxesOverlap(target, r, shift)) continue;
     for (const position of r.ring) {
       const lng = position[0];
       const lat = position[1];
       if (lng === undefined || lat === undefined) continue;
-      if (!pointInBox(lng, lat, box)) continue;
-      if (pointInPolygonGeometry(lng, lat, geometry)) return true;
+      if (!pointInBox(lng + shift, lat, target)) continue;
+      if (pointInContinuousPolygon(lng + shift, lat, target.rings)) return true;
     }
   }
   return false;
+}
+
+/** The integer turns that can bring `b` into `a`'s bounding box. */
+function overlappingTurns(a: Box, b: Box): readonly [number, number] | null {
+  if (a.south > b.north || b.south > a.north) return null;
+  const first = Math.ceil((a.west - b.east) / 360);
+  const last = Math.floor((a.east - b.west) / 360);
+  return first <= last && Number.isSafeInteger(first) && Number.isSafeInteger(last) ? [first, last] : null;
+}
+
+function componentsOverlap(a: BoxedPolygon, b: BoxedPolygon, shift: number): boolean {
+  if (anyVertexInside(b, a, shift) || anyVertexInside(a, b, -shift)) return true;
+  // Crossing with no vertex of either inside the other, as in a plus sign.
+  return a.boxed.some((ra) => b.boxed.some((rb) => ringsCross(ra, rb, shift)));
 }
 
 /**
@@ -276,24 +298,19 @@ export function geometriesOverlap(
   b: Geometry | null | undefined
 ): boolean {
   if (!a || !b) return false;
-  const ringsA = boxedRings(a);
-  const ringsB = boxedRings(b);
-  if (ringsA.length === 0 || ringsB.length === 0) return false;
+  const polygonsA = boxedPolygons(a);
+  const polygonsB = boxedPolygons(b);
+  const boxA = unionBox(polygonsA);
+  const boxB = unionBox(polygonsB);
+  if (!boxA || !boxB || !overlappingTurns(boxA, boxB)) return false;
 
-  const boxA = unionBox(ringsA);
-  const boxB = unionBox(ringsB);
-  if (boxA === null || boxB === null) return false;
-  if (!boxesOverlap(boxA, boxB)) return false;
-
-  // Containment, both directions: either area may be the one wholly inside.
-  if (anyVertexInside(ringsB, boxA, a)) return true;
-  if (anyVertexInside(ringsA, boxB, b)) return true;
-
-  // Crossing with no vertex of either inside the other: two rectangles laid in
-  // a plus sign overlap while every corner of each is outside the other.
-  for (const ra of ringsA) {
-    for (const rb of ringsB) {
-      if (ringsCross(ra, rb)) return true;
+  for (const polygonA of polygonsA) {
+    for (const polygonB of polygonsB) {
+      const turns = overlappingTurns(polygonA, polygonB);
+      if (!turns) continue;
+      for (let turn = turns[0]; turn <= turns[1]; turn++) {
+        if (componentsOverlap(polygonA, polygonB, turn * 360)) return true;
+      }
     }
   }
   return false;

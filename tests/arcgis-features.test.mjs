@@ -41,4 +41,8 @@ test('only a complete FeatureCollection passes', () => {
     () => assertCompleteFeatureCollection({ ...ok, exceededTransferLimit: true }),
     /partial FeatureCollection/
   );
+  assert.throws(
+    () => assertCompleteFeatureCollection({ ...ok, properties: { exceededTransferLimit: true } }),
+    /partial FeatureCollection/
+  );
 });

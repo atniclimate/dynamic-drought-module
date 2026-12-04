@@ -1,7 +1,7 @@
 import { test, expect } from './offline-test';
 import type { Geometry } from 'geojson';
 
-import { geometriesOverlap } from '../src/util/polygon-overlap';
+import { geometriesOverlap, overlapVertexCount } from '../src/util/polygon-overlap';
 
 /**
  * Pure-logic coverage for the spatial predicate that stops the place-conditions
@@ -84,6 +84,55 @@ test.describe('geometriesOverlap', () => {
     expect(geometriesOverlap(small, big)).toBe(true);
   });
 
+  test('an Aleutian outline overlaps alerts on either side of the antimeridian', () => {
+    const outline = polygon(square(179, 50, -179, 52));
+    const contained = polygon(square(179.5, 50.5, 179.75, 51.5));
+    // The alert crosses the outline in a plus sign with no contained vertices.
+    const crossing = polygon(square(-179.75, 49, -179.5, 53));
+    const greenwich = polygon(square(-0.5, 49, 0.5, 53));
+    for (const [alert, overlaps] of [[contained, true], [crossing, true], [greenwich, false]] as const) {
+      expect(geometriesOverlap(outline, alert)).toBe(overlaps);
+      expect(geometriesOverlap(alert, outline)).toBe(overlaps);
+    }
+  });
+
+  test('the fire query can budget dateline rings and holes while declining ambiguous geometry', () => {
+    const dateline = square(179, 50, -179, 54);
+    const hole = square(-179.25, 51, 179.25, 53);
+    const winding = [[0, 0], [120, 10], [-120, 10], [0, 0]];
+    expect(overlapVertexCount({ type: 'Polygon', coordinates: [dateline, hole] })).toBe(10);
+    expect(overlapVertexCount({ type: 'MultiPolygon', coordinates: [[dateline], [winding]] })).toBe(0);
+    expect(overlapVertexCount({ type: 'Polygon', coordinates: [dateline.slice(1)] })).toBe(0);
+  });
+
+  test('a dateline component keeps its hole aligned with its exterior', () => {
+    const outline: Geometry = {
+      type: 'MultiPolygon',
+      coordinates: [
+        [square(179, 50, -179, 54), square(-179.25, 51, 179.25, 53)],
+        [square(174, 52, 175, 53)]
+      ]
+    };
+    const insideHole = polygon(square(-179.75, 51.25, -179.5, 52.75));
+    const crossingHole = polygon(square(-179.5, 51.25, -179.125, 52.75));
+    for (const [alert, overlaps] of [[insideHole, false], [crossingHole, true]] as const) {
+      expect(geometriesOverlap(outline, alert)).toBe(overlaps);
+      expect(geometriesOverlap(alert, outline)).toBe(overlaps);
+    }
+  });
+
+  test('split outlines touch at the same meridian even when it has opposite signs', () => {
+    const west = polygon(square(179, 50, 180, 52));
+    const east = polygon(square(-180, 50, -179, 52));
+    expect(geometriesOverlap(west, east)).toBe(true);
+    expect(geometriesOverlap(east, west)).toBe(true);
+  });
+
+  test('an open authored triangle still overlaps an alert inside it', () => {
+    const outline = polygon([[0, 0], [10, 0], [0, 10]]);
+    expect(geometriesOverlap(outline, polygon(square(1, 1, 2, 2)))).toBe(true);
+  });
+
   test('touching edges count as overlapping', () => {
     // Two boundaries digitised from the same source share an edge exactly.
     const west = polygon(square(0, 0, 5, 10));
@@ -109,5 +158,12 @@ test.describe('geometriesOverlap', () => {
   test('a degenerate ring is ignored rather than throwing', () => {
     const degenerate: Geometry = { type: 'Polygon', coordinates: [[[0, 0]]] };
     expect(geometriesOverlap(degenerate, polygon(square(0, 0, 10, 10)))).toBe(false);
+  });
+
+  test('a ring winding once around the globe cannot establish overlap', () => {
+    const winding = polygon([[0, 0], [120, 10], [-120, 10], [0, 0]]);
+    const alert = polygon(square(1, 1, 2, 2));
+    expect(geometriesOverlap(alert, winding)).toBe(false);
+    expect(geometriesOverlap(winding, alert)).toBe(false);
   });
 });

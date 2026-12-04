@@ -22,10 +22,14 @@ export function assertCompleteFeatureCollection(raw: unknown): FeatureCollection
   ) {
     throw new Error('Expected a GeoJSON FeatureCollection.');
   }
-  if ((raw as { exceededTransferLimit?: unknown }).exceededTransferLimit === true) {
+  const collection = raw as FeatureCollection & {
+    exceededTransferLimit?: unknown;
+    properties?: { exceededTransferLimit?: unknown } | null;
+  };
+  if (collection.exceededTransferLimit === true || collection.properties?.exceededTransferLimit === true) {
     throw new Error('ArcGIS returned a partial FeatureCollection.');
   }
-  return raw as FeatureCollection;
+  return collection;
 }
 
 export function isArealGeometry(geometry: Geometry | null | undefined): geometry is ArealGeometry {

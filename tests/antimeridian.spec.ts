@@ -27,6 +27,7 @@ import {
   zoomToFitLongitudeSpan
 } from '../src/config/regions';
 import { buildBoundaryContext, geometryBbox } from '../src/impact/context';
+import { pointInPolygonGeometry, representativePoint } from '../src/util/point-in-polygon';
 import { captureWarnings } from './map-harness';
 
 type FetchNifcClaims =
@@ -36,9 +37,10 @@ async function withFetchNifcClaims<T>(
   run: (fetchNifcClaims: FetchNifcClaims) => Promise<T>
 ): Promise<T> {
   const vite = await createViteServer({
+    configFile: false,
     appType: 'custom',
     logLevel: 'silent',
-    server: { middlewareMode: true }
+    server: { middlewareMode: true, watch: null }
   });
   try {
     const sourceModule = (await vite.ssrLoadModule(
@@ -114,6 +116,36 @@ const PNW_POLYGON: Polygon = {
     ]
   ]
 };
+
+test('representative points and membership stay on the correct side of the world', () => {
+  // Use the naive box to exercise the scan even when the supplied center is Greenwich.
+  const point = representativePoint(WRAP_SEGMENT_POLYGON, [-179, 51, 179, 52]);
+  expect(Math.abs(point?.lng ?? 0)).toBeGreaterThan(179);
+  expect(pointInPolygonGeometry(179.5, 51.5, WRAP_SEGMENT_POLYGON)).toBe(true);
+  expect(pointInPolygonGeometry(-179.5, 51.5, WRAP_SEGMENT_POLYGON)).toBe(true);
+  expect(pointInPolygonGeometry(0, 51.5, WRAP_SEGMENT_POLYGON)).toBe(false);
+
+  const split = representativePoint(CROSSING_LOBES, [178, 51, -170, 53]);
+  expect(split?.lng).toBeLessThan(-170);
+  expect(split && pointInPolygonGeometry(split.lng, split.lat, CROSSING_LOBES)).toBe(true);
+  expect(representativePoint(PNW_POLYGON, [-124, 45.5, -117, 49])).toEqual({ lng: -120.5, lat: 47.25 });
+  expect(representativePoint(null, [-124, 45.5, -117, 49])).toBeNull();
+});
+
+test('a dateline hole stays aligned with its exterior even when it starts on the other side', () => {
+  const polygon: Polygon = {
+    type: 'Polygon',
+    coordinates: [
+      ...WRAP_SEGMENT_POLYGON.coordinates,
+      [[-179.5, 51.25], [179.5, 51.25], [179.5, 51.75], [-179.5, 51.75], [-179.5, 51.25]]
+    ]
+  };
+  expect(pointInPolygonGeometry(180, 51.5, polygon)).toBe(false);
+  expect(pointInPolygonGeometry(179.25, 51.5, polygon)).toBe(true);
+  const point = representativePoint(polygon, [179, 51, -179, 52]);
+  expect(Math.abs(point?.lng ?? 0)).toBeGreaterThan(179);
+  expect(point && pointInPolygonGeometry(point.lng, point.lat, polygon)).toBe(true);
+});
 
 test.describe('normalizeLongitude (T-M0-4 D1)', () => {
   test('congruent modulo 360 into [-180, 180], sign-preserving at the edges', () => {
