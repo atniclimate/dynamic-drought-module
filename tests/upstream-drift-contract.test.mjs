@@ -423,6 +423,28 @@ test('extractOutFields keeps an unresolvable identifier as unresolved instead of
   assert.equal(found[0].via, 'MYSTERY_FIELDS');
 });
 
+test('the agency fields used by place readings are covered by the existing layer probes', async () => {
+  const urls = await readFile(new URL('../src/config/urls.ts', import.meta.url), 'utf8');
+  const source = await readFile(new URL('../src/state/place-readings.ts', import.meta.url), 'utf8');
+  const probes = new Map((await buildFieldProbeEntries(extractUrls(urls)))
+    .map(({ key, fieldsExpected }) => [key, fieldsExpected]));
+  const senders = extractOutFields(stripComments(source));
+  assert.deepEqual(senders.map(({ via }) => via), ['codeField', 'literal', 'literal', 'NIFC_FIRE_FIELDS']);
+  const ecoregion = /return level === 'IV' \? '([^']+)' : '([^']+)'/.exec(source);
+  assert.ok(ecoregion, 'identify the layer IV and III code fields used by ecoregionCodeField');
+  const nifcSort = /orderByFields: '([^' ]+) ASC'/.exec(source);
+  assert.ok(nifcSort, 'identify the NIFC paging sort field');
+  for (const [key, fields] of [
+    ['epaEcoregionsMapServer/7', [ecoregion[1]]],
+    ['epaEcoregionsMapServer/11', [ecoregion[2]]],
+    ['biaLarFeatureServer', senders[1].fields],
+    ['censusAiannhMapServer/47', senders[2].fields],
+    ['nifcFires', [...senders[3].fields, nifcSort[1]]],
+  ]) {
+    assert.deepEqual(fields.filter((field) => !probes.get(`fields:${key}`)?.includes(field)), [], key);
+  }
+});
+
 test('buildFieldProbeEntries throws on an unresolvable list instead of skipping it', async () => {
   const root = await mkdtemp(join(tmpdir(), 'ddm-drift-'));
   const first = ARCGIS_FIELD_PROBES[0];
@@ -461,6 +483,7 @@ const OUT_FIELDS_SENDERS = [
   'src/layers/usdm.ts',
   'src/map/satellite.ts',
   'src/state/display-snapshot.ts',
+  'src/state/place-readings.ts',
   'src/state/watershed-geometry.ts',
   'src/ui/heatrisk-sequence.ts',
   'src/ui/island/place-studio.tsx',

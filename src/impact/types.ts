@@ -152,7 +152,7 @@ export interface NwsProductsReading {
 }
 
 /** Current mapped WFIGS perimeters intersecting the selection's bounding box,
- * counted by incident class. `lowerBound` marks a count cut at the record cap. */
+ * counted by incident class. `lowerBound` marks an incomplete service page. */
 export interface WfigsPerimetersReading {
   readonly kind: 'wfigs-perimeters';
   readonly wildfire: number;
@@ -571,6 +571,8 @@ export interface ContainingPlaces {
  */
 export interface BoundarySelectionContext {
   readonly kind: BoundaryKind;
+  /** Level of an EPA ecoregion selected by its map layer. */
+  readonly ecoregionLevel?: 'III' | 'IV';
   /** Display title, for example the ecoregion name or the reservation LARNAME. */
   readonly title: string;
   /** The clicked feature's raw GeoJSON properties (may be null). */
@@ -589,10 +591,9 @@ export interface BoundarySelectionContext {
    */
   readonly readAt?: string;
   /**
-   * The place's whole outline as its publishing service supplied it, set only
-   * beside `pointInsidePlace` (a search, Locate, Place Studio or State
-   * briefing). The USDM read is made over it (sources.ts `fetchUsdmClaims`).
-   * Never a click's tile-clipped outline.
+   * The place's whole outline as its publishing service supplied it. The USDM
+   * read uses it for area queries (sources.ts `fetchUsdmClaims`). A briefing
+   * can carry both a resolved whole outline and the original click location.
    */
   readonly placeGeometry?: Geometry | null;
   /**

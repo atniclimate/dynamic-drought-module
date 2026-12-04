@@ -546,7 +546,8 @@ export const ARCGIS_FIELD_PROBES = Object.freeze([
   { key: 'wbdMapServer', file: 'src/config/place-catalog.ts', layer: '/1' },
   { key: 'wbdMapServer', file: 'src/config/place-catalog.ts', layer: '/2' },
   { key: 'wbdMapServer', file: 'src/impact/water-supply.ts', layer: '/4' },
-  { key: 'nifcFires', file: 'src/layers/nifc-fires.ts', layer: '', constName: 'NIFC_OUT_FIELDS' },
+  // The place readings also depend on OBJECTID for stable ordering between pages.
+  { key: 'nifcFires', file: 'src/layers/nifc-fires.ts', layer: '', constName: 'NIFC_OUT_FIELDS', queryFields: ['OBJECTID'] },
   // The BC Wildfire Service perimeters (layer, minimap and briefing share this reader).
   { key: 'bcwsFirePerimeters', file: 'src/util/bcws-perimeter-read.ts', layer: '', constName: 'BCWS_OUT_FIELDS' },
   { key: 'censusAiannhMapServer', file: 'src/layers/aiannh.ts', layer: '/47' },
@@ -608,6 +609,8 @@ export const ARCGIS_FIELD_PROBES = Object.freeze([
 export const OUT_FIELDS_SENDERS_COVERED_ELSEWHERE = Object.freeze({
   'src/config/urls.ts': 'documentation comments only; no query is built here',
   'src/state/display-snapshot.ts': 'extracted list (BIA LARID) is a subset of the biaLarFeatureServer row today; not probed on its own',
+  'src/state/place-readings.ts':
+    'the EPA ecoregion codes (level IV layer 7, level III layer 11), BIA reservation, Census AIANNH layer 47, and NIFC fields are subsets of their existing rows; the NIFC row also checks the paging sort field',
   'src/ui/search-controller.ts':
     'the BIA fields are the same five as the biaLarFeatureServer row, and the Census AIANNH layer 47 fields are byte-identical to the censusAiannhMapServer row (src/layers/aiannh.ts); not probed on its own',
   'src/state/watershed-geometry.ts':
@@ -789,7 +792,7 @@ export async function buildFieldProbeEntries(urlEntries, root = join(__dirname, 
     if (lists.length === 0) {
       throw new Error(`field probe ${probe.key}${probe.layer}: no outFields list resolved from ${probe.file}${probe.constName ? ` via ${probe.constName}` : ''}`);
     }
-    const fieldsExpected = [...new Set(lists.flat())];
+    const fieldsExpected = [...new Set([...lists.flat(), ...(probe.queryFields ?? [])])];
     entries.push({
       key: `fields:${probe.key}${probe.layer}`,
       url: `${base.url}${probe.layer}?f=pjson`,
