@@ -1,4 +1,4 @@
-import { test, expect, type Locator } from './offline-test';
+import { continueLocalRoute, test, expect, type Locator } from './offline-test';
 import { gotoApp, waitForLayerSettled } from './helpers';
 
 async function rect(locator: Locator): Promise<{ x: number; y: number; width: number; height: number }> {
@@ -218,6 +218,28 @@ test.describe('mobile side rail and glass panels', () => {
     await expect.poll(async () => panel.evaluate((element) => element.parentElement === document.body)).toBe(true);
     await expect(panel).toBeVisible();
     await expect(panel).toHaveAttribute('aria-modal', 'true');
+  });
+
+  test('opening Place retries a failed phone search without changing the viewport', async ({ page }) => {
+    let failSearch = true;
+    await page.route(/\/search-controller-[^/?]*\.js(\?|$)/, (route) =>
+      failSearch ? route.abort('failed') : continueLocalRoute(route)
+    );
+    const failed = page.waitForEvent('console', (message) =>
+      message.text().includes('[mobile-sheet] search mount failed')
+    );
+    await gotoApp(page);
+    await failed;
+    failSearch = false;
+
+    const place = page.locator('#mobile-footer-nav button[data-tab="place"]');
+    const search = page.locator('#sheet-search [data-ddm-search]');
+    await place.click();
+    await expect(search).toBeVisible();
+    await page.locator('#sheet-close').click();
+    await place.click();
+    await expect(search).toBeVisible();
+    await expect(search).toHaveCount(1);
   });
 
   test('short phones keep search results and panel actions reachable', async ({ page }) => {

@@ -461,9 +461,9 @@ function renderAtHand(): void {
 
 /**
  * Mount the ONE shared search into the sheet's at-hand block, replacing the
- * U2 stopgap place `<select>`. Called on first sheet activation (guarded to
- * run once); the sheet activates only on a mobile, non-embed viewport, so the
- * search-controller chunk (and the island it pulls) never loads for an embed
+ * U2 stopgap place `<select>`. Activation starts the load and opening a search
+ * door retries a failure. The sheet is only active on mobile, outside embeds,
+ * so the search-controller chunk (and the island it pulls) never loads for an embed
  * (the C1 rule). The container is stable DOM, so the mount survives every
  * `renderAtHand()` rebuild; the component's own page-wide sequence keeps its
  * element ids distinct from the console-catalog and Brief-head mounts.
@@ -651,6 +651,7 @@ function openFooterTab(tab: SheetTab): void {
     return;
   }
   if (tab === 'brief' || tab === 'place') {
+    mountSheetSearch();
     if (getViewMode() !== 'brief') setViewMode('brief');
   } else if (tab === 'layers') {
     if (getViewMode() !== 'console') setViewMode('console');
