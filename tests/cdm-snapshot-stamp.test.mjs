@@ -13,6 +13,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { Unzip, UnzipInflate, unzipSync, zipSync } from 'fflate';
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -79,4 +80,27 @@ test('the builder refuses an archive whose classes do not nest, so a dropped mem
   assert.throws(() => check(archive('D0', 'D2', 'D3')), /D2 without D1/);
   assert.throws(() => check(archive('D0', 'D1', 'D2', 'D4')), /D4 without D3/);
   for (const ok of [['D0'], ['D0', 'D1'], ['D0', 'D1', 'D2', 'D3', 'D4']]) check(archive(...ok));
+});
+
+test('the builder bounds individual and cumulative ZIP expansion', () => {
+  const source = readFileSync(new URL('../scripts/build-cdm-snapshot.mjs', import.meta.url), 'utf8');
+  const body = source.match(/function expandArchive\(bytes, maxBytes = MAX_EXPANDED_BYTES\) \{[\s\S]*?\n\}/)?.[0];
+  assert.ok(body, 'the builder keeps its ZIP size checks in expandArchive');
+  const loadExpand = new Function('Unzip', 'UnzipInflate', 'unzipSync', `${body}; return expandArchive;`);
+  const expand = loadExpand(Unzip, UnzipInflate, unzipSync);
+  const readme = Buffer.from('Source notes\n'.repeat(8));
+  const archive = zipSync({ 'readme.txt': readme, 'license.txt': [readme, { level: 0 }] });
+  const expanded = expand(archive, 2 * readme.length);
+  assert.equal(expanded.expandedBytes, 2 * readme.length);
+  assert.deepEqual([...expanded.members.entries()], [
+    ['readme.txt', readme],
+    ['license.txt', readme]
+  ]);
+  assert.throws(() => expand(archive, readme.length - 1), /byte ceiling/);
+  assert.throws(() => expand(archive, 2 * readme.length - 1), /byte ceiling/);
+
+  const expandWithSizeMismatch = loadExpand(Unzip, UnzipInflate, (bytes, { filter }) =>
+    unzipSync(bytes, { filter: (entry) => filter({ ...entry, originalSize: entry.originalSize - 1 }) })
+  );
+  assert.throws(() => expandWithSizeMismatch(archive, 2 * readme.length), /decoded ZIP member size/);
 });

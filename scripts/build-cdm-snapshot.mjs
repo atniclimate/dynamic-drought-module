@@ -22,7 +22,7 @@ import { basename, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fetchBufferedWithBudget } from '../src/util/fetch.ts';
 
-import { unzipSync } from 'fflate';
+import { Unzip, UnzipInflate, unzipSync } from 'fflate';
 import mapshaper from 'mapshaper';
 
 const ZIP_ROOT =
@@ -118,6 +118,66 @@ function decodeText(bytes, name) {
   } catch {
     throw new Error(`archive member is not UTF-8 text: ${name}`);
   }
+}
+
+function expandArchive(bytes, maxBytes = MAX_EXPANDED_BYTES) {
+  const catalog = new Map();
+  let declaredBytes = 0;
+  // Read the central directory without inflating any member.
+  unzipSync(bytes, {
+    filter(entry) {
+      if (catalog.has(entry.name)) throw new Error(`duplicate ZIP member: ${entry.name}`);
+      if (entry.compression !== 0 && entry.compression !== 8) {
+        throw new Error(`unsupported ZIP compression for ${entry.name}: ${entry.compression}`);
+      }
+      declaredBytes += entry.originalSize;
+      if (declaredBytes > maxBytes) {
+        throw new Error(`expanded archive exceeds the ${maxBytes} byte ceiling`);
+      }
+      catalog.set(entry.name, entry);
+      return false;
+    }
+  });
+
+  const members = new Map();
+  let expandedBytes = 0;
+  const unzip = new Unzip((file) => {
+    const entry = catalog.get(file.name);
+    if (
+      !entry ||
+      entry.compression !== file.compression ||
+      (file.size !== undefined && file.size !== entry.size)
+    ) {
+      throw new Error(`ZIP member disagrees with central directory: ${file.name}`);
+    }
+    catalog.delete(file.name);
+    const member = Buffer.alloc(entry.originalSize);
+    let memberBytes = 0;
+    file.ondata = (error, chunk, final) => {
+      if (error) throw error;
+      expandedBytes += chunk.byteLength;
+      const nextMemberBytes = memberBytes + chunk.byteLength;
+      if (expandedBytes > maxBytes) {
+        throw new Error(`expanded archive exceeds the ${maxBytes} byte ceiling`);
+      }
+      if (nextMemberBytes > member.length || (final && nextMemberBytes !== member.length)) {
+        throw new Error(`decoded ZIP member size disagrees with central directory: ${file.name}`);
+      }
+      member.set(chunk, memberBytes);
+      memberBytes = nextMemberBytes;
+      if (final) members.set(file.name, member);
+    };
+    file.start();
+  });
+  unzip.register(UnzipInflate);
+  // Limit how much DEFLATE output can be produced before the next size check.
+  const chunkBytes = 4096;
+  const memberCount = catalog.size;
+  for (let start = 0; start < bytes.length; start += chunkBytes) {
+    unzip.push(bytes.subarray(start, start + chunkBytes), start + chunkBytes >= bytes.length);
+  }
+  if (members.size !== memberCount) throw new Error('archive has incomplete ZIP members');
+  return { members, expandedBytes };
 }
 
 function stewardshipMatches(name, text) {
@@ -543,24 +603,13 @@ async function main() {
   const requested = parseMonth(process.argv[2]);
   const sourceUrl = archiveUrl(requested);
   const downloaded = await downloadArchive(sourceUrl);
-  const members = unzipSync(downloaded.bytes);
-  const memberNames = Object.keys(members)
-    .filter((name) => !name.endsWith('/'))
-    .sort();
-  const expandedBytes = memberNames.reduce(
-    (sum, name) => sum + members[name].byteLength,
-    0
-  );
-  if (expandedBytes > MAX_EXPANDED_BYTES) {
-    throw new Error(
-      `expanded archive is ${expandedBytes} bytes, over the ${MAX_EXPANDED_BYTES} byte ceiling`
-    );
-  }
+  const { members, expandedBytes } = expandArchive(downloaded.bytes);
+  const memberNames = [...members.keys()].sort();
 
   const present = new Map();
   const stewardshipFindings = [];
   for (const name of memberNames) {
-    const text = decodeText(members[name], name);
+    const text = decodeText(members.get(name), name);
     const matches = stewardshipMatches(name, text);
     if (matches.length > 0) {
       stewardshipFindings.push({ member: name, matches });
