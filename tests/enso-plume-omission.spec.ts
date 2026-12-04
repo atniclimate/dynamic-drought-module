@@ -47,7 +47,7 @@ test.describe('ENSO plume omission (indices-only snapshot)', () => {
       panel.locator('.impact-claim', { hasText: 'probabilistic ENSO outlook' })
     ).toHaveCount(0);
     await expect(
-      panel.locator('.impact-claim-chart', { hasText: 'odds of El Nino' })
+      panel.locator('.impact-claim-chart', { hasText: /odds of El Ni[nñ]o/ })
     ).toHaveCount(0);
   });
 });

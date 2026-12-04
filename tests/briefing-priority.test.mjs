@@ -500,7 +500,7 @@ test('reasons are sentences in issuer words, carrying no number the reading did 
     'drought:usdm': 'U.S. Drought Monitor: D2 Severe drought at the selected point',
     'heat:heatrisk': 'NWS HeatRisk: 3 Major at the selected point, on the 0 to 4 scale',
     'fire:spc': 'SPC Day 2 Fire Weather Outlook: Extremely Critical at the selected point',
-    'enso:enso': 'El Nino conditions present: RONI +1.69 (JAS 2026, preliminary)'
+    'enso:enso': 'El Niño conditions present: RONI +1.69 (JAS 2026, preliminary)'
   });
   // The NWS priority number, the row number and the class rank are never printed.
   for (const entry of order.ranked) {

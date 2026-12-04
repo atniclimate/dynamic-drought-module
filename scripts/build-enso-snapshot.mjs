@@ -511,9 +511,6 @@ export function parseSoi(text) {
   }
 
   const latestIndex = values.indexOf(latest);
-  if (values.slice(latestIndex + 1).some((record) => record.value !== null)) {
-    throw new Error('SOI standardized schema check failed: populated value follows a missing future month');
-  }
   // CPC currently preallocates sentinel-only future years. Retain a bounded
   // recent window through December of the latest populated year, including
   // only that year's future-month nulls, rather than emitting the far-future

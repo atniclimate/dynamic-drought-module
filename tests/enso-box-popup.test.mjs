@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { rejectEnsoSnapshot } from '../scripts/lib/enso-snapshot-contract.mjs';
 
 /**
  * ENSO B1: the Nino 3.4 box popup model, built from a trimmed copy of the
@@ -35,6 +36,7 @@ const {
   currentEnsoBoxRead
 } = await import('../src/ui/enso-box-popup.ts');
 const { ENSO_INDICES_SHARED_KEY, invalidateSharedJsonRequest, pendingSharedTransportCount } = await import('../src/util/fetch.ts');
+const { EnsoIndicesError, fetchEnsoIndices } = await import('../src/util/enso-indices.ts');
 const { serializePopupFrame } = await import('../src/ui/popup-frame.ts');
 const { sparklineSvg } = await import('../src/ui/charts.ts');
 const { setPlaceSelection } = await import('../src/state/place-selection.ts');
@@ -45,8 +47,11 @@ const seasonal = (name, file, anoms, preliminary) => ({
   sourceUrl: `https://www.cpc.ncep.noaa.gov/data/indices/${file}`,
   published: '2026-10-03',
   method: { basePeriod: '1991-2020' },
+  phase: 'neutral',
   latest: { seas: 'JAS', year: 2026, anom: anoms[anoms.length - 1], preliminary },
-  values: anoms.map((anom, i) => ({ seas: ['MJJ', 'JJA', 'JAS'][i], year: 2026, anom }))
+  values: [0, 0, ...anoms].map((anom, i) => ({
+    seas: ['MAM', 'AMJ', 'MJJ', 'JJA', 'JAS'][i], year: 2026, anom, preliminary: false
+  }))
 });
 
 function snapshot(overrides = {}) {
@@ -68,15 +73,45 @@ function snapshot(overrides = {}) {
 
 const ready = (json) => buildEnsoBoxPopupModel({ kind: 'ready', snapshot: readEnsoBoxSnapshot(json) });
 
+test('the SST reader uses the displayed day and tile level and skips unverified imagery', async (t) => {
+  const { readSstClassAt } = await import('../src/ui/sst-point-read.ts');
+  // Two pixels packed into one bit each: opaque #6b00db on the left, transparent on the right.
+  const bytes = Uint8Array.from(Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABAQMAAADO7O3JAAAABlBMVEUAAABrANvw5JZSAAAAAnRSTlMA/1uRIrUAAAAKSURBVHicY2gAAACCAIF3zXK2AAAAAElFTkSuQmCC',
+    'base64'
+  ));
+  const nextDay = Uint8Array.from(Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABAQMAAADO7O3JAAAABlBMVEUAAACAAABEUqJPAAAAAnRSTlMA/1uRIrUAAAAKSURBVHicY2gAAACCAIF3zXK2AAAAAElFTkSuQmCC',
+    'base64'
+  ));
+  const urls = [];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    urls.push(String(url));
+    // After rollover the alias serves a warm tile at the same spot.
+    const body = String(url).includes('/default/default/') ? nextDay : bytes;
+    return new Response(body, { headers: { 'Content-Type': 'image/png' } });
+  });
+  const signal = new AbortController().signal;
+  const point = { lng: -165, lat: 10, tileZoom: 2, frame: '2026-09-20' };
+  assert.deepEqual(await readSstClassAt(point, signal), {
+    status: 'ready', color: '#6b00db', words: 'Cooler than usual'
+  });
+  assert.deepEqual(await readSstClassAt({ ...point, lng: -110 }, signal), { status: 'no-data' });
+  assert.deepEqual(await readSstClassAt({ ...point, tileZoom: null }, signal), { status: 'unreadable' });
+  assert.deepEqual(await readSstClassAt({ ...point, frame: null }, signal), { status: 'unreadable' });
+  assert.equal(urls.length, 2);
+  assert.ok(urls.every((url) => url.endsWith('/2026-09-20/GoogleMapsCompatible_Level7/2/1/0.png')));
+});
+
 test('the ready model lists RONI, ONI, weekly Nino 3.4 and SOI in order', () => {
   const model = ready(snapshot());
-  assert.equal(model.title, 'Nino 3.4 (the ENSO index region)');
+  assert.equal(model.title, 'Niño 3.4 (the ENSO index region)');
   assert.deepEqual(
     model.value.map((r) => r.label),
     [
-      'Relative Oceanic Nino Index (RONI)',
-      'Oceanic Nino Index (ONI)',
-      'Weekly Nino 3.4 sea surface temperature',
+      'Relative Oceanic Niño Index (RONI)',
+      'Oceanic Niño Index (ONI)',
+      'Weekly Niño 3.4 sea surface temperature',
       'Southern Oscillation Index (SOI)'
     ]
   );
@@ -88,8 +123,8 @@ test('the ready model lists RONI, ONI, weekly Nino 3.4 and SOI in order', () => 
   assert.equal(model.clocks[0].at.date, '2026-10-12');
   assert.deepEqual(model.qualifications, [
     'RONI base period: 1991-2020',
-    'Weekly Nino 3.4 base period: 1991-2020',
-    'Weekly Nino 3.4 date: week centre'
+    'Weekly Niño 3.4 base period: 1991-2020',
+    'Weekly Niño 3.4 date: week centre'
   ]);
   assert.equal(model.issuer.productKey, 'ensoIndex');
   assert.equal(model.source.link.href, 'https://www.cpc.ncep.noaa.gov/data/indices/RONI.ascii.txt');
@@ -98,7 +133,7 @@ test('the ready model lists RONI, ONI, weekly Nino 3.4 and SOI in order', () => 
 test('the chart carries the whole RONI series with the +/-0.5 guides', () => {
   const [chart] = ready(snapshot()).details;
   assert.equal(chart.kind, 'chart');
-  assert.equal(chart.data.length, 3);
+  assert.equal(chart.data.length, 5);
   assert.deepEqual(chart.options.guides, [0.5, -0.5]);
   const svg = sparklineSvg(chart.data, chart.options);
   assert.equal((svg.match(/stroke-dasharray/g) ?? []).length, 2);
@@ -111,13 +146,13 @@ test('a null SOI omits its row; a malformed weekly block is dropped', () => {
       nino34Weekly: { latest: { year: 2026, month: 13, day: 7, total: 30, anom: 3.3 } }
     })
   );
-  assert.deepEqual(model.value.map((r) => r.label), ['Relative Oceanic Nino Index (RONI)', 'Oceanic Nino Index (ONI)']);
+  assert.deepEqual(model.value.map((r) => r.label), ['Relative Oceanic Niño Index (RONI)', 'Oceanic Niño Index (ONI)']);
 });
 
 test('the frame serializer accepts the ready, loading and unavailable models', () => {
   const html = serializePopupFrame(ready(snapshot()));
   assert.match(html, /data-popup-chart="enso-box-roni"/);
-  assert.match(html, /Relative Oceanic Nino Index \(RONI\)/);
+  assert.match(html, /Relative Oceanic Niño Index \(RONI\)/);
   for (const kind of ['loading', 'unavailable']) {
     const model = buildEnsoBoxPopupModel({ kind });
     assert.equal(model.value[0].state, kind);
@@ -169,6 +204,38 @@ test('a blank or corrupt snapshot reads as unreadable, never as data', () => {
   assert.equal(readEnsoBoxSnapshot(snapshot({ roni: { ...snapshot().roni, sourceUrl: 'https://user:pw@x.test/' } })), null);
 });
 
+test('the producer and shared runtime agree on the required RONI source URL', async (t) => {
+  const bundled = JSON.parse(readFileSync(new URL('../public/data/enso-indices.json', import.meta.url), 'utf8'));
+  const variants = [
+    [bundled.roni.sourceUrl, true],
+    ['https://example.test/roni?format=text', true],
+    ['/data/roni.txt', false],
+    ['//example.test/roni', false],
+    ['https://[invalid]/roni', false],
+    ['http://example.test/roni', false],
+    ['https://reader:sample@example.test/roni', false]
+  ];
+  for (const [sourceUrl, accepted] of variants) {
+    const json = { ...bundled, roni: { ...bundled.roni, sourceUrl } };
+    invalidateSharedJsonRequest(ENSO_INDICES_SHARED_KEY);
+    const mockedFetch = t.mock.method(globalThis, 'fetch', async () => Response.json(json));
+    try {
+      const rejection = rejectEnsoSnapshot(JSON.stringify(json));
+      if (accepted) {
+        assert.equal(rejection, null, sourceUrl);
+        const runtime = await fetchEnsoIndices('/data/enso-indices.json', new AbortController().signal);
+        assert.equal(runtime.roni.sourceUrl, sourceUrl);
+      } else {
+        assert.match(rejection, /roni\.sourceUrl/, sourceUrl);
+        await assert.rejects(fetchEnsoIndices('/data/enso-indices.json', new AbortController().signal), EnsoIndicesError);
+      }
+    } finally {
+      mockedFetch.mock.restore();
+      invalidateSharedJsonRequest(ENSO_INDICES_SHARED_KEY);
+    }
+  }
+});
+
 test('the loader reads through the shared transport and honours an aborted signal', async () => {
   const controller = new AbortController();
   controller.abort();
@@ -178,8 +245,17 @@ test('the loader reads through the shared transport and honours an aborted signa
   try {
     globalThis.fetch = async () => new Response('', { status: 200, headers: { 'content-type': 'application/json' } });
     await assert.rejects(loadEnsoBoxSnapshot(new AbortController().signal));
-    globalThis.fetch = async () => new Response(JSON.stringify({ retrieved: 'x' }), { status: 200 });
-    assert.deepEqual(await loadEnsoBoxSnapshot(new AbortController().signal), { kind: 'unavailable' });
+    for (const retrieved of ['x', '2026-02-30', '2026-13-01']) {
+      globalThis.fetch = async () => Response.json(snapshot({ retrieved }));
+      assert.deepEqual(await loadEnsoBoxSnapshot(new AbortController().signal), { kind: 'unavailable' });
+    }
+    globalThis.fetch = async () => new Response(JSON.stringify(snapshot({
+      nino34Weekly: { latest: { month: 19 } }
+    })));
+    const recovered = await loadEnsoBoxSnapshot(new AbortController().signal);
+    assert.equal(recovered.kind, 'ready');
+    assert.equal(recovered.snapshot.nino34Weekly, undefined);
+    assert.equal(recovered.snapshot.soi.latest.value, -2);
   } finally {
     globalThis.fetch = realFetch;
     invalidateSharedJsonRequest(ENSO_INDICES_SHARED_KEY);

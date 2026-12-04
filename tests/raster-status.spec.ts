@@ -179,10 +179,11 @@ test.describe('tile-proven raster readiness in the browser (DDM-P14-T04, found-0
   // the SST frame proof is DescribeDomains, and it precedes ready. The latest
   // frame is mounted for instant paint before the time axis answers, so its
   // tiles are served at once in the cases below while the axis is held.
-  test('sst-anomaly reads loading while DescribeDomains is held, even with the latest frame served, and live once the axis answers', async ({
+  test('sst-anomaly keeps loading until the dated latest frame proves its own tiles', async ({
     page
   }) => {
     const domains = routeGate();
+    const datedFrame = routeGate();
     await page.route(isSstDomains, async (route) => {
       await domains.held;
       await route
@@ -190,9 +191,15 @@ test.describe('tile-proven raster readiness in the browser (DDM-P14-T04, found-0
         .catch(() => undefined);
     });
     let latestServed = 0;
+    let datedRequested = 0;
     await page.route(isSstTile, async (route) => {
+      const url = new URL(route.request().url());
+      if (isSstFrameTile(url, '2026-09-24')) {
+        datedRequested += 1;
+        await datedFrame.held;
+      }
       await fulfillPng(route);
-      if (isSstLatestTile(new URL(route.request().url()))) latestServed += 1;
+      if (isSstLatestTile(url)) latestServed += 1;
     });
     await gotoApp(page, '?view=console&layers=sst-anomaly', { bootIdle: false });
     await expect.poll(() => latestServed).toBeGreaterThan(0);
@@ -201,6 +208,9 @@ test.describe('tile-proven raster readiness in the browser (DDM-P14-T04, found-0
     await expect(awaitQuiescence(page, HOLD_PROBE_MS)).rejects.toThrow(/sst-anomaly/);
     await expect(layerPill(page, 'sst-anomaly')).toHaveText(PILL.loading);
     domains.release();
+    await expect.poll(() => datedRequested).toBeGreaterThan(0);
+    await expect(layerPill(page, 'sst-anomaly')).toHaveText(PILL.loading);
+    datedFrame.release();
     await awaitQuiescence(page);
     await expect(layerPill(page, 'sst-anomaly')).toHaveText(PILL.live);
     await expect(page.locator('#time-bar .time-bar-stamp-headline')).toHaveText('Observed Sep 24, 2026');

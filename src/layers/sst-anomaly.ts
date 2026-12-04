@@ -43,7 +43,7 @@
  * deliberately reads qualitatively and does not assert one.
  */
 
-import type * as maplibregl from 'maplibre-gl';
+import * as maplibregl from 'maplibre-gl';
 
 import { URLS } from '../config/urls';
 import { renderSstAnomalyLegend } from '../ui/sst-anomaly-legend';
@@ -66,6 +66,7 @@ import { showToast } from '../ui/overlay';
 import { activateEnsoFlow, cancelEnsoFlowLoad, deactivateEnsoFlow } from './enso-flow';
 import { activateEnsoChain, deactivateEnsoChain } from '../ui/enso-chain-loader';
 import { identifyAt, registerClickTarget } from '../map/interaction-coordinator';
+import type { SstPoint } from '../ui/sst-point-read';
 import {
   buildEnsoBoxPopupModel,
   cancelEnsoBoxRead,
@@ -84,9 +85,21 @@ const LAYER_KEY = 'sst-anomaly';
  * is enumerated, and as inactive on deactivate.
  */
 const SST_SNAPSHOT_EVENT = 'ddm:sst-snapshot';
+/**
+ * A click on the map while this surface is on: where, at what tile level, and which
+ * frame was on screen (null for the provider's latest). The raster carries no
+ * attributes on the client, so the panel's ocean box reads the source tile's
+ * pixel for the spot itself (src/ui/sst-point-read.ts). Announced at every
+ * width; the listener decides whether it has a box to fill. Not announced
+ * while a step is handing one frame over to the next (`handoffEpoch`): the
+ * screen then shows the old frame, or both, and there is no one frame to read.
+ */
+const SST_POINT_EVENT = 'ddm:sst-point';
 const FEATURE_DOOR_EVENT = 'ddm:feature-door';
 const SOURCE_ID = 'sst-anomaly';
 const LAYER_ID = 'sst-anomaly';
+// The GIBS GoogleMapsCompatible_Level7 tile matrix and MapLibre's raster zoom rule.
+const SST_TILE_COVER = { tileSize: 256, minzoom: 0, maxzoom: 7, roundZoom: true };
 const NINO_SOURCE_ID = 'nino34-box';
 /** Invisible fill: the click and hover target for the whole box interior. */
 const NINO_FILL_ID = 'nino34-box-fill';
@@ -121,7 +134,7 @@ const DOMAINS_TIMEOUT_MS = RASTER_PROOF_DEADLINE_MS;
 
 let masterController: AbortController | null = null;
 let tileWatch: RasterTileWatch | null = null;
-/** The default frame watcher's latest verdict; null until a cycle ends. */
+/** The startup raster watcher's latest verdict; null until a cycle ends. */
 let tileVerdict: RasterTileOutcome | null = null;
 /**
  * True from the start of an activation until its time axis (DescribeDomains)
@@ -147,10 +160,17 @@ let dateIndex = 0;
  * displayed frame, the one it faded from, and at most one lookahead). */
 let mountedFrames: string[] = [];
 /** The dated frame the module last mounted AS THE DISPLAYED frame; null
- * while only the boot-time `default` (latest) layer is up. Tracked
+ * while the startup raster is up. Tracked
  * separately from `mountedFrames` because a lookahead frame is mounted at
  * opacity 0 and must never be mistaken for the frame on screen. */
 let displayedFrame: string | null = null;
+/** The step (its `stepEpoch`) that is handing one frame over to the next, from
+ * the moment it makes the new frame the displayed one until its crossfade has
+ * finished: `displayedFrame` names the new frame while the screen still shows
+ * the old one, or both. Null when no step is. A step that was superseded
+ * leaves its own number here, which no longer equals `stepEpoch`, so a handoff
+ * that never finishes cannot hold the map's clicks back for good. */
+let handoffEpoch: number | null = null;
 /** The frame mounted purely as lookahead (opacity 0), or null. */
 let prefetchedFrame: string | null = null;
 /** Each dated frame is its own source, so each proves its own tiles, from the
@@ -164,6 +184,8 @@ let playEpoch = 0;
 /** Unsubscribes the active surface's view-mode listener (the Brief pause). */
 let viewModeOff: (() => void) | null = null;
 let buffering = false;
+/** The day pinned to the startup raster once the provider lists its dates. */
+let latestFrameDate: string | null = null;
 /** Supersede counter (invariant 5). */
 let stepEpoch = 0;
 
@@ -183,7 +205,7 @@ function emitSstSnapshot(
   );
 }
 
-const NINO34_LABEL = 'Nino 3.4 (the ENSO index region)';
+const NINO34_LABEL = 'Niño 3.4 (the ENSO index region)';
 
 const NINO34_BOX: GeoJSON.Feature = {
   type: 'Feature',
@@ -344,9 +366,8 @@ function mountFrame(map: maplibregl.Map, date: string, opacity: number): void {
     map.addSource(id, {
       type: 'raster',
       tiles: [frameTileTemplate(date)],
-      tileSize: 256,
-      // Load-bearing: the GIBS tile matrix set tops out at z=7 (URLS stamp).
-      maxzoom: 7,
+      tileSize: SST_TILE_COVER.tileSize,
+      maxzoom: SST_TILE_COVER.maxzoom,
       attribution: 'NASA EOSDIS GIBS · GHRSST MUR SST anomaly'
     });
   }
@@ -388,8 +409,8 @@ function unmountFrame(map: maplibregl.Map, date: string): void {
 
 /**
  * Show the frame at `index`: mount it, buffer its tiles (pill: loading),
- * crossfade from whatever dated frame is visible (or from the boot-time
- * `default` layer on the first step), then unmount all but the last two
+ * crossfade from the visible frame (the startup raster on the first step),
+ * then unmount all but the last two
  * frames so memory stays bounded while the browser HTTP cache keeps the
  * loop's tiles warm.
  */
@@ -397,12 +418,11 @@ async function showFrame(map: maplibregl.Map, index: number): Promise<void> {
   if (dates.length === 0) return;
   const signal = masterController?.signal ?? null;
   if (!signal) return;
-  const myEpoch = ++stepEpoch;
 
   const clamped = Math.min(dates.length - 1, Math.max(0, index));
   const date = dates[clamped]!;
-  const previous = displayedFrame;
-  if (previous === date && dateIndex === clamped) return;
+  if (displayedFrame === date && dateIndex === clamped && handoffEpoch === null) return;
+  const myEpoch = ++stepEpoch;
   // A step replaces whatever the link asked for, so its fallback statement
   // no longer describes the frame on screen.
   restoreNote = null;
@@ -412,6 +432,7 @@ async function showFrame(map: maplibregl.Map, index: number): Promise<void> {
   // the buffer wait below resolves at once.
   mountFrame(map, date, 0);
   displayedFrame = date;
+  handoffEpoch = myEpoch;
   if (prefetchedFrame === date) prefetchedFrame = null;
 
   // The pill is this frame's own tile verdict, never the frame it fades
@@ -438,20 +459,20 @@ async function showFrame(map: maplibregl.Map, index: number): Promise<void> {
   const incoming = [
     { layerId: frameSourceId(date), prop: 'raster-opacity', target: RASTER_OPACITY }
   ];
-  // Every other mounted frame, not only `previous`: a step superseded during
-  // its tile wait leaves `previous` naming a frame never shown, while the day
-  // on screen is another one. A lookahead already at 0 stays at 0.
+  // A superseded step may have left several frames mounted. Fade them all;
+  // a lookahead already at 0 stays at 0.
   const outgoing = mountedFrames
     .filter((other) => other !== date)
     .map((other) => ({ layerId: frameSourceId(other), prop: 'raster-opacity', target: RASTER_OPACITY }));
   if (map.getLayer(LAYER_ID)) {
-    // First dated step: fade the boot-time `default` layer out for good.
+    // First timeline step: fade the startup raster out for good.
     outgoing.push({ layerId: LAYER_ID, prop: 'raster-opacity', target: RASTER_OPACITY });
   }
 
   installTimeBar(map);
   await crossfadeFrames(map, outgoing, incoming);
   if (signal.aborted || myEpoch !== stepEpoch) return;
+  handoffEpoch = null;
 
   if (map.getLayer(LAYER_ID)) map.setLayoutProperty(LAYER_ID, 'visibility', 'none');
 
@@ -628,6 +649,35 @@ function installTimeBar(map: maplibregl.Map): void {
 // Activate / deactivate
 // ---------------------------------------------------------------------------
 
+function mountLatestRaster(map: maplibregl.Map, date: string | null): void {
+  // Replace the source so MapLibre cannot reuse alias tiles under a dated source.
+  const layers = map.getStyle().layers;
+  const layerIndex = layers.findIndex(({ id }) => id === LAYER_ID);
+  const beforeId = layerIndex === -1 ? undefined : layers[layerIndex + 1]?.id;
+  tileWatch?.detach();
+  tileVerdict = null;
+  if (map.getLayer(LAYER_ID)) map.removeLayer(LAYER_ID);
+  if (map.getSource(SOURCE_ID)) map.removeSource(SOURCE_ID);
+  tileWatch = watchRasterTiles(map, SOURCE_ID, (state) => {
+    tileVerdict = state;
+    if (displayedFrame === null && !axisPending) reportStatus(state);
+  }, TILE_PROOF_WATCH);
+  map.addSource(SOURCE_ID, {
+    type: 'raster',
+    tiles: [date === null ? URLS.gibsSstAnomalyWmts : frameTileTemplate(date)],
+    tileSize: SST_TILE_COVER.tileSize,
+    maxzoom: SST_TILE_COVER.maxzoom,
+    attribution: 'NASA EOSDIS GIBS · GHRSST MUR SST anomaly'
+  });
+  map.addLayer({
+    id: LAYER_ID,
+    type: 'raster',
+    source: SOURCE_ID,
+    paint: { 'raster-opacity': RASTER_OPACITY }
+  }, beforeId);
+  latestFrameDate = date;
+}
+
 /**
  * Add the SST anomaly raster (the `default` latest frame for instant
  * paint), the Nino 3.4 box, and the legend, then enumerate the TIME axis
@@ -637,19 +687,16 @@ function installTimeBar(map: maplibregl.Map): void {
  * row C1; DDM-P14-T04, review finding C2): the pill reads loading until it
  * answers, even once the latest frame's tiles are proven, so a link that
  * names a historical `sst=` date never reads live from the latest frame.
- * Once it answers, a linked historical frame is shown and its own tiles
- * decide live; otherwise the latest frame's verdict speaks. A linked date
+ * Once it answers, the selected date is pinned and its own tiles decide
+ * live. A linked date
  * the axis does not list, or an axis that fails or cannot be read, falls
  * back to the latest frame: `sst=` is cleared first, and the stamp states
  * which date could not be shown. Enumeration failing is not an error for
  * the latest frame itself: it still renders on its own tile verdict; only
  * the temporal controls stay down (an honest absence, logged).
  *
- * Worst case to a terminal state (M8): a plain boot is bounded by the
- * larger of DOMAINS_TIMEOUT_MS and the tile proof's deadline, both below
- * the 10 s boot-idle budget. A historical link proves its own frame after
- * the axis answers, so its worst case is the two deadlines in sequence,
- * above that budget: the declared mismatch.
+ * A dated frame proves its own tiles after the axis answers. Both waits
+ * are bounded, but in sequence their deadlines can exceed boot-idle.
  */
 export async function activate(map: maplibregl.Map): Promise<void> {
   reportStatus('loading');
@@ -667,30 +714,9 @@ export async function activate(map: maplibregl.Map): Promise<void> {
   axisPending = true;
 
   try {
-    // A re-activation over the source its watcher has been proving (no
-    // deactivate between) keeps both; see the watcher below.
-    const kept = tileWatch !== null && map.getSource(SOURCE_ID) !== undefined;
-    if (!map.getSource(SOURCE_ID)) {
-      map.addSource(SOURCE_ID, {
-        type: 'raster',
-        tiles: [URLS.gibsSstAnomalyWmts],
-        tileSize: 256,
-        // Load-bearing: the GIBS tile matrix set tops out at z=7 (see the
-        // URLS stamp). MapLibre overzooms from here.
-        maxzoom: 7,
-        attribution: 'NASA EOSDIS GIBS · GHRSST MUR SST anomaly'
-      });
-    }
-
-    if (!map.getLayer(LAYER_ID)) {
-      map.addLayer({
-        id: LAYER_ID,
-        type: 'raster',
-        source: SOURCE_ID,
-        paint: {
-          'raster-opacity': RASTER_OPACITY
-        }
-      });
+    // Re-activation keeps the existing source and its proof when possible.
+    if (!map.getLayer(LAYER_ID) || !map.getSource(SOURCE_ID) || tileWatch === null) {
+      mountLatestRaster(map, latestFrameDate);
     } else if (displayedFrame === null) {
       // Only while no dated frame is on screen. A re-activation over a
       // displayed dated frame (no deactivate between) leaves the latest
@@ -758,28 +784,6 @@ export async function activate(map: maplibregl.Map): Promise<void> {
       });
     }
 
-    // Tile proof for the boot-time `default` (latest) frame: live only once
-    // the view's tiles load, live (partial) when some fail, unavailable when
-    // none load or none were requested (DR-050 a). It speaks for the surface
-    // only after the time axis has answered (axisPending) and until a dated
-    // frame is displayed; that frame's own watcher (mountFrame) speaks from
-    // then on. A kept source keeps its watcher and evidence: a rendered
-    // source whose tiles are cached emits no new tile event, so a fresh
-    // watcher would read unavailable on its deadline alone. A source this
-    // call adds is proven afresh.
-    if (!kept) {
-      tileWatch?.detach();
-      tileVerdict = null;
-      tileWatch = watchRasterTiles(
-        map,
-        SOURCE_ID,
-        (state) => {
-          tileVerdict = state;
-          if (displayedFrame === null && !axisPending) reportStatus(state);
-        },
-        TILE_PROOF_WATCH
-      );
-    }
     activateEnsoFlow(map);
     // The mode's chain exists exactly while this surface does (src/ui/enso-chain-loader.ts).
     activateEnsoChain(map);
@@ -793,7 +797,7 @@ export async function activate(map: maplibregl.Map): Promise<void> {
     const pacificHint = (): void => {
       if (signal.aborted || pacificHintShown || viewIncludesNino34(map)) return;
       pacificHintShown = true;
-      showToast('Sea surface warmer or cooler than usual, worldwide. Zoom out to the equatorial Pacific for El Nino and La Nina.');
+      showToast('Sea surface warmer or cooler than usual, worldwide. Zoom out to the equatorial Pacific for El Niño and La Niña.');
     };
     if (map.isMoving()) map.once('moveend', pacificHint);
     else pacificHint();
@@ -808,7 +812,7 @@ export async function activate(map: maplibregl.Map): Promise<void> {
     // with real dates.
     const held = displayedFrame === null ? undefined : frameVerdicts.get(displayedFrame);
     if (held) reportStatus(held);
-    emitSstSnapshot('ready', null);
+    emitSstSnapshot('ready', displayedFrame ?? latestFrameDate);
   } catch (err) {
     console.warn('[sst-anomaly] activation failed.', err);
     reportStatus('error');
@@ -834,16 +838,23 @@ export async function activate(map: maplibregl.Map): Promise<void> {
     dates = [];
   }
 
-  // A failed, empty or unreadable enumeration is one user-visible situation
-  // so long as no dated frame is on screen: the provider's latest frame is
-  // painted with no date to state, and a linked date cannot be resolved
-  // without an axis, so the link heals and the stamp names the date it
-  // could not show. A dated frame already on the map (kept from a prior
-  // activation; this activation's own axis just failed, before any restore
-  // of its own could run) keeps its own date and its sst=; only the stamp
-  // changes, to say the axis could not be re-read this time.
+  // A failed axis keeps the raster on screen. A frame pinned by an earlier
+  // activation keeps its date while stepping stays off.
   if (dates.length === 0) {
     if (displayedFrame !== null) {
+      if (handoffEpoch !== null) {
+        // The previous activation admitted the date, then lost its buffer/fade
+        // wait. Finish that handoff before naming the day in the stamp or a click.
+        for (const day of mountedFrames) {
+          const layer = frameSourceId(day);
+          map.setPaintProperty(layer, 'raster-opacity-transition', { duration: 0, delay: 0 });
+          map.setPaintProperty(layer, 'raster-opacity', day === displayedFrame ? RASTER_OPACITY : 0);
+        }
+        map.setLayoutProperty(LAYER_ID, 'visibility', 'none');
+        timeline.setSstDate(displayedFrame === latestFrameDate ? null : displayedFrame);
+        handoffEpoch = null;
+        buffering = false;
+      }
       installStampOnlyTimeBar(null, displayedFrame);
       releaseLatestVerdict();
       return;
@@ -851,7 +862,7 @@ export async function activate(map: maplibregl.Map): Promise<void> {
     const plan = planSstRestore(timeline.sstDate, dates);
     const linked = plan.kind === 'fallback' ? plan.requested : null;
     if (linked !== null) timeline.setSstDate(null);
-    installStampOnlyTimeBar(linked);
+    installStampOnlyTimeBar(linked, latestFrameDate);
     releaseLatestVerdict();
     return;
   }
@@ -868,15 +879,10 @@ export async function activate(map: maplibregl.Map): Promise<void> {
     await restoring;
     return; // showFrame installed the bar
   }
-  if (plan.kind === 'fallback' && displayedFrame !== null) {
-    // A changed axis no longer lists the date this activation kept on
-    // screen (only a prior, re-activated call can have put it there: this
-    // activation's own plan is either 'restore' or this 'fallback', never
-    // both, so its own restore branch above cannot have run first): step
-    // to the newest frame it does list, since the retained frame is no
-    // longer a real position on the new rail. showFrame clears restoreNote
-    // and sst= (the last index) itself, so the fallback note is written
-    // only after it resolves, and the bar is re-installed to pick it up.
+  if (displayedFrame !== null && (displayedFrame !== dates[dateIndex] || handoffEpoch !== null)) {
+    // An earlier activation left a dated frame up. Keep the date and imagery
+    // together as the refreshed axis takes the view to its newest day.
+    timeline.setSstDate(null);
     const stepping = showFrame(map, dates.length - 1);
     const stepGuardEpoch = stepEpoch;
     axisPending = false;
@@ -886,20 +892,21 @@ export async function activate(map: maplibregl.Map): Promise<void> {
     // before making it: a superseding deactivate, or a newer activate or
     // showFrame call, must leave neither restoreNote nor the bar changed.
     if (signal.aborted || stepGuardEpoch !== stepEpoch) return;
-    restoreNote = outsideWindowNote(plan.requested);
-    installTimeBar(map);
+    if (plan.kind === 'fallback') {
+      restoreNote = outsideWindowNote(plan.requested);
+      installTimeBar(map);
+    }
     return;
   }
-  // The newest date is the latest frame already up (the URL canonicalizes to
-  // no date). A date the axis does not list (outside the window, or a gap
-  // day) falls back to the latest frame and the stamp says so. Either way
-  // the URL heals BEFORE the latest frame's verdict is released. (A dated
-  // frame already on the map, from a re-activation, is not the latest
-  // frame, so the note is never written over it.)
-  if (plan.kind === 'fallback' && displayedFrame === null) {
+  // The URL heals before the newest frame can speak for the surface.
+  if (plan.kind === 'fallback') {
     restoreNote = outsideWindowNote(plan.requested);
   }
   timeline.setSstDate(null);
+  const latest = dates[dateIndex]!;
+  if (displayedFrame === null && latestFrameDate !== latest) {
+    mountLatestRaster(map, latest);
+  }
   releaseLatestVerdict();
   installTimeBar(map);
 
@@ -943,6 +950,8 @@ export function deactivate(map: maplibregl.Map): void {
     unmountFrame(map, date);
   }
   displayedFrame = null;
+  latestFrameDate = null;
+  handoffEpoch = null;
   prefetchedFrame = null;
   cancelEnsoBoxRead();
   for (const id of [NINO_LABEL_ID, NINO_LINE_ID, NINO_FILL_ID, LAYER_ID]) {
@@ -988,6 +997,41 @@ function mountChartOnPaint(map: maplibregl.Map, model: ReturnType<typeof buildEn
   map.on('click', stop);
 }
 
+/** Find the canonical tile level at a point where the SST raster has settled. */
+export function displayedSstTileZoom(map: maplibregl.Map, lng: number, lat: number, sourceId: string): number | null {
+  if (map.isMoving() || map.getTerrain()) return null;
+  const point = maplibregl.MercatorCoordinate.fromLngLat([lng, lat]);
+  const containsPoint = ({ canonical: { z, x, y }, wrap }: maplibregl.OverscaledTileID): boolean => {
+    const size = 2 ** z;
+    return x === Math.floor((point.x - wrap) * size) && y === Math.floor(point.y * size);
+  };
+  const ideal = map.coveringTiles(SST_TILE_COVER).find(containsPoint);
+  if (!ideal) return null;
+
+  // As in raster-status, guard MapLibre's tile manager. Public loaded checks also
+  // settle on errors, and coveringTiles describes targets even when a parent draws instead.
+  const manager = map.style?.tileManagers?.[sourceId];
+  if (!manager) return null;
+  const tile = manager.getTile?.(ideal);
+  if (!tile || tile.state !== 'loaded' || tile.fadeOpacity !== 1) return null;
+  const coveringIds = manager.getRenderableIds?.().filter((id) => {
+    const shown = manager.getTileByID?.(id);
+    return shown && containsPoint(shown.tileID);
+  });
+  return coveringIds?.length === 1 && coveringIds[0] === ideal.key ? ideal.canonical.z : null;
+}
+
+function announceSstPoint(map: maplibregl.Map, lng: number, lat: number, knownWater?: true): void {
+  if (!map.getLayer(LAYER_ID) || handoffEpoch === stepEpoch) return;
+  const source = displayedFrame === null ? SOURCE_ID : frameSourceId(displayedFrame);
+  window.dispatchEvent(new CustomEvent(SST_POINT_EVENT, {
+    detail: {
+      lng, lat, tileZoom: displayedSstTileZoom(map, lng, lat, source), frame: displayedFrame ?? latestFrameDate,
+      ...(knownWater ? { knownWater } : {})
+    } satisfies SstPoint
+  }));
+}
+
 /**
  * The Nino 3.4 box is the one click target: the anomaly raster has no
  * per-pixel attributes on the client. The coordinator's respond is
@@ -1008,11 +1052,24 @@ export function bindPopups(map: maplibregl.Map): void {
       return { model };
     }
   });
-  // The ENSO key's Nino 3.4 button (src/ui/map-key.ts) opens this popup at the box centre.
+  // The ENSO key samples open water and opens the popup at the box centre.
   window.addEventListener(FEATURE_DOOR_EVENT, (event) => {
     if ((event as CustomEvent<unknown>).detail !== 'nino34' || !map.getLayer(NINO_FILL_ID)) return;
+    const [lng, lat] = NINO34_CENTRE;
+    announceSstPoint(map, lng, lat, true);
     startEnsoBoxRead();
-    identifyAt(map, [NINO_FILL_ID, NINO_LINE_ID], NINO34_CENTRE[0], NINO34_CENTRE[1]);
+    identifyAt(map, [NINO_FILL_ID, NINO_LINE_ID], lng, lat);
+  });
+  // Pointer clicks sample the frame on screen, including inside the popup's dashed box.
+  map.on('click', (event) => {
+    if (!map.getLayer(LAYER_ID)) return;
+    const { lng, lat } = event.lngLat;
+    const [centreLng, centreLat] = NINO34_CENTRE;
+    const wrappedCentreLng = centreLng + 360 * Math.round((lng - centreLng) / 360);
+    const centre = map.project([wrappedCentreLng, centreLat]);
+    // The centre is independently known water, even when neither tile can be read.
+    const atCentre = Math.abs(centre.x - event.point.x) <= 1 && Math.abs(centre.y - event.point.y) <= 1;
+    announceSstPoint(map, lng, lat, atCentre ? true : undefined);
   });
   map.on('mouseenter', NINO_FILL_ID, () => {
     // A deactivate cancels the read; restart it on hover so a mouse click after re-entry is not "loading".

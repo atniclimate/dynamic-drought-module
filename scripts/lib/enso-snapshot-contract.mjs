@@ -1,8 +1,8 @@
 /**
  * The ONE shared El Nino / Southern Oscillation (ENSO) snapshot contract.
  *
- * Mirrors the runtime consumer (src/impact/enso.ts loadEnsoSnapshot and its
- * guards) so every producer and transport step enforces exactly what the
+ * Mirrors the runtime consumers in src/util/enso-indices.ts and
+ * src/impact/enso.ts so every producer and transport step enforces what the
  * consumer requires. Used by: the builder (scripts/build-enso-snapshot.mjs,
  * before writing) and any scheduled refresh workflow (via
  * scripts/validate-enso-snapshot.mjs, before committing). Added 2026-07-28
@@ -12,7 +12,7 @@
  * the live briefing lost its ENSO read (ground-truth audit, plan T0-1).
  *
  * Keep this file dependency-free (plain Node) and keep the guards aligned
- * with src/impact/enso.ts when the consumer contract changes.
+ * with the runtime when the consumer contract changes.
  *
  * Extended 2026-09-02 (report 13, ENSOSCI-01 and ENSOSCI-04). The addition
  * is additive: every field the 2026-07-28 contract required is still
@@ -95,7 +95,9 @@ function isNonEmptyString(value) {
 }
 
 function isIsoDay(value) {
-  return typeof value === 'string' && ISO_DAY.test(value);
+  if (typeof value !== 'string' || !ISO_DAY.test(value)) return false;
+  const date = new Date(value + 'T00:00:00Z');
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
 function hasValidPublished(value) {
@@ -208,6 +210,16 @@ function isIndexSeries(value) {
     value.values.length >= 5 &&
     value.values.every(isSeasonalIndexPoint)
   );
+}
+
+// Match checkPopupHref in src/util/escape.ts for the required RONI link.
+function isRoniSourceUrl(href) {
+  try {
+    const url = new URL(href);
+    return url.protocol === 'https:' && url.username === '' && url.password === '';
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -582,6 +594,8 @@ export function validateEnsoSnapshot(parsed) {
         `${series} is missing or fails the consumer contract ` +
         '(sourceUrl, phase, and points with seas/year/finite anom/boolean preliminary; at least 5 values)'
       );
+    } else if (series === 'roni' && !isRoniSourceUrl(parsed.roni.sourceUrl)) {
+      errors.push('roni.sourceUrl must be an absolute HTTPS URL without credentials');
     }
   }
   if (parsed.nino34 !== undefined && !isNino34Series(parsed.nino34)) {

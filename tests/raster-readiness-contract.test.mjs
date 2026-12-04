@@ -1848,9 +1848,15 @@ function stepSst(index) {
   bar.rail.onStep(index);
 }
 
-test('sst-anomaly stays loading until its first selected-frame tile succeeds, then reads live', async () => {
+test('sst-anomaly stays loading until the pinned latest day loads, even if its mutable alias already painted', async () => {
   await withLayer('sst-anomaly', SST, async ({ mod, map, status }) => {
-    await mod.activate(map);
+    const activation = mod.activate(map);
+    assert.match(map.getSource('sst-anomaly').tiles[0], /\/default\/default\//);
+    map.requestTile('sst-anomaly', 'alias');
+    map.loadTile('sst-anomaly', 'alias', true);
+    assert.equal(registry.getStatus('sst-anomaly'), 'loading');
+    await activation;
+    assert.match(map.getSource('sst-anomaly').tiles[0], /\/default\/2026-09-24\//);
     assert.equal(registry.getStatus('sst-anomaly'), 'loading');
     assert.ok(!status.seen.includes('ready'), `read ${status.seen.join(' -> ')} before any tile`);
     map.requestTile('sst-anomaly', 'g1');

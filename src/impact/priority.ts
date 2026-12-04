@@ -197,11 +197,11 @@ export const PRIORITY_ROWS: readonly PriorityRow[] = [
   },
   {
     key: 'enso-conditions',
-    title: 'El Nino or La Nina conditions present',
+    title: 'El Niño or La Niña conditions present',
     issuer: 'NOAA Climate Prediction Center',
     // src/impact/enso.ts fetchEnsoClaims: `roni.state.conditions` of the bundled snapshot.
     field: 'the newest operational RONI season against the CPC threshold of plus or minus 0.5 degrees Celsius',
-    classes: ['El Nino conditions', 'La Nina conditions'],
+    classes: ['El Niño conditions', 'La Niña conditions'],
     orderBasis: 'presence only; neutral conditions are read and listed, not ranked',
     basisUrl: 'https://www.cpc.ncep.noaa.gov/products/analysis_monitoring/enso/roni/'
   }
@@ -407,8 +407,8 @@ function ensoPhrase(reading: Extract<ClaimReading, { kind: 'enso-index' }>): str
 }
 
 const ENSO_CONDITIONS_WORD: Readonly<Record<'el-nino' | 'la-nina' | 'neutral', string>> = {
-  'el-nino': 'El Nino',
-  'la-nina': 'La Nina',
+  'el-nino': 'El Niño',
+  'la-nina': 'La Niña',
   neutral: 'Neutral'
 };
 
@@ -420,7 +420,7 @@ export function readingHeadline(reading: ClaimReading): string | null {
     case 'wfigs-perimeters': {
       const count = reading.onPlace ?? reading.wildfire;
       if (count === 0) return null;
-      // shortcut: the outline read's own record cap is not carried, so 50 or more wildfires on one place read as exactly that many; carry it if a place ever holds that many.
+      // An on-place count is present only when its own query was complete.
       const floor = reading.lowerBound && reading.onPlace === undefined ? 'At least ' : '';
       return `${floor}${count} mapped wildfire ${count === 1 ? 'perimeter' : 'perimeters'}`;
     }

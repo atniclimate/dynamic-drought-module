@@ -28,52 +28,20 @@
  */
 
 import { URLS } from '../config/urls';
-import { fetchSharedJsonWithBudget, ENSO_INDICES_SHARED_KEY } from '../util/fetch';
+import {
+  fetchEnsoIndices,
+  hasValidPublished,
+  type EnsoDirection,
+  type EnsoPhase,
+  type IndexSeries,
+  type IndexState,
+  type SeasonalIndexPoint
+} from '../util/enso-indices';
 import { isObject } from '../util/guards';
-import { oniLineSvg, type OniPoint } from '../ui/charts';
+import { oniLineSvg } from '../ui/charts';
 import { makeClaim } from './evidence';
 import type { SourceResult } from './sources';
 import type { BoundarySelectionContext, EnsoIndexReading } from './types';
-
-type EnsoPhase = 'el-nino' | 'la-nina' | 'neutral';
-
-/** The trailing-season trajectory word carried by the snapshot's state block. */
-type EnsoDirection = 'strengthening' | 'weakening' | 'steady';
-
-interface SeasonalIndexPoint extends OniPoint {
-  readonly preliminary: boolean;
-  /** Present on `latest` from snapshot builds after 2026-09-02. */
-  readonly exceedsThreshold?: boolean;
-  readonly thresholdSide?: 'above' | 'below' | 'within';
-}
-
-/**
- * CPC's rules, kept apart (report 13, ENSOSCI-01). `conditions` answers the
- * onset rule on the newest three-month season, which is the present-tense
- * question a reader is asking; `episode` is the historical five-season
- * classification and is never the headline; `emerging` is derived from the
- * two. The snapshot computes these, and `readState` recomputes them from the
- * series when an older snapshot carries only the legacy `phase`.
- */
-interface IndexState {
-  readonly conditions: EnsoPhase;
-  readonly episode: EnsoPhase;
-  readonly direction: EnsoDirection;
-  readonly emerging: boolean;
-  readonly threshold: number;
-  readonly conditionsRule: string;
-  readonly episodeRule: string;
-}
-
-interface IndexSeries {
-  readonly sourceUrl: string;
-  readonly published?: string;
-  /** Legacy alias of `state.episode`, retained so an old file still loads. */
-  readonly phase: EnsoPhase;
-  readonly state?: IndexState;
-  readonly latest: SeasonalIndexPoint;
-  readonly values: SeasonalIndexPoint[];
-}
 
 interface Nino34Point {
   readonly year: number;
@@ -199,7 +167,7 @@ export async function readEnsoPhaseLabel(
 // meets the index. U-ENSO-REPAIR briefly shipped a bare "operational RONI"
 // here; the full-suite run caught it through tests/evidence-contract.spec.ts,
 // which was outside that lane's fence and outside both review rounds.
-const SOURCE = 'NOAA CPC Relative Oceanic Nino Index (RONI) and observed ENSO indices';
+const SOURCE = 'NOAA CPC Relative Oceanic Niño Index (RONI) and observed ENSO indices';
 /**
  * The lead clause of `MODULATORS`, held on its own so a surface that shows it
  * alone (the ENSO chain's disclosure summary) shows the same words, never a
@@ -286,7 +254,6 @@ function directionOf(change: number): EnsoDirection {
   const rounded = Math.round(change * 100) / 100;
   return rounded >= DIRECTION_BAND ? 'strengthening' : rounded <= -DIRECTION_BAND ? 'weakening' : 'steady';
 }
-const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
 const MONTH_NAMES = [
   'January',
   'February',
@@ -351,6 +318,29 @@ function companionFresh(published: string | undefined, limit = HARD_STALE_DAYS):
   return age === null || age <= limit;
 }
 
+function monthlyCompanionFresh(series: Nino34Series | SoiSeries, limit = HARD_STALE_DAYS): boolean {
+  if (series.published !== undefined) return companionFresh(series.published, limit);
+  // A new retrieval can still contain a frozen table. Age an undated table from
+  // the last day of its latest observation month.
+  const { year, month } = series.latest;
+  const age = (Date.now() - Date.UTC(year, month, 0)) / 86_400_000;
+  return age >= 0 && age <= limit;
+}
+
+function weeklyCompanionFresh(series: Nino34WeeklySeries): boolean {
+  const { year, month, day } = series.latest;
+  const observed = new Date(Date.UTC(year, month - 1, day));
+  if (
+    observed.getUTCFullYear() !== year ||
+    observed.getUTCMonth() !== month - 1 ||
+    observed.getUTCDate() !== day
+  ) return false;
+
+  const age = (Date.now() - observed.getTime()) / 86_400_000;
+  // The 45-day window applies to the latest observation when CPC supplies no publication date.
+  return age >= 0 && (series.published === undefined ? age <= 45 : companionFresh(series.published, 45));
+}
+
 /**
  * U+00A0 between "published" and its date (S30D D1 M27, DDM-P10-T12), so a
  * date never stands alone on the last line of the provenance sentence. Kept
@@ -372,8 +362,8 @@ function publishedParts(snap: EnsoSnapshot): string[] {
   return [
     snap.roni.published ? `RONI published${TIE}${nbDate(snap.roni.published)}` : null,
     snap.oni.published ? `ONI published${TIE}${nbDate(snap.oni.published)}` : null,
-    snap.nino34?.published ? `analyzed monthly Nino 3.4 published${TIE}${nbDate(snap.nino34.published)}` : null,
-    snap.nino34Weekly?.published ? `weekly Nino 3.4 published${TIE}${nbDate(snap.nino34Weekly.published)}` : null,
+    snap.nino34?.published ? `analyzed monthly Niño 3.4 published${TIE}${nbDate(snap.nino34.published)}` : null,
+    snap.nino34Weekly?.published ? `weekly Niño 3.4 published${TIE}${nbDate(snap.nino34Weekly.published)}` : null,
     snap.soi?.published ? `standardized SOI published${TIE}${nbDate(snap.soi.published)}` : null
   ].filter((part): part is string => part !== null);
 }
@@ -607,25 +597,25 @@ function tendency(state: IndexState): TendencyRead {
     case 'el-nino':
       return {
         text:
-          'With El Nino conditions present, the Pacific Northwest read rests on what past El Nino events did. Across those events, fall and winter in Idaho, Oregon and Washington have tended to run warmer and drier, and the USDA Northwest Climate Hub states that a drier, warmer winter results in more precipitation falling as rain than snow, which can lead to decreased runoff and less summer water availability, and can in turn contribute to drought and increased wildfire risk. That tendency has not held for snowpack in the strongest events: the Washington State Climate Office notes that the three strongest El Ninos on record in the modern era (1982-83, 1997-98 and 2015-16) each produced near-normal Washington snowpack, and the University of Washington College of the Environment report of that finding adds that it is hard to say whether it is a real pattern or a small sample. ' +
+          'With El Niño conditions present, the Pacific Northwest read rests on what past El Niño events did. Across those events, fall and winter in Idaho, Oregon and Washington have tended to run warmer and drier, and the USDA Northwest Climate Hub states that a drier, warmer winter results in more precipitation falling as rain than snow, which can lead to decreased runoff and less summer water availability, and can in turn contribute to drought and increased wildfire risk. That tendency has not held for snowpack in the strongest events: the Washington State Climate Office notes that the three strongest El Niños on record in the modern era (1982-83, 1997-98 and 2015-16) each produced near-normal Washington snowpack, and the University of Washington College of the Environment report of that finding adds that it is hard to say whether it is a real pattern or a small sample. ' +
           MODULATORS,
-        source: 'USDA Northwest Climate Hub, El Nino in the Northwest',
+        source: 'USDA Northwest Climate Hub, El Niño in the Northwest',
         sourceUrl: NW_HUB_EL_NINO_URL,
         lineage: [NW_HUB_LINEAGE, WA_CLIMATE_OFFICE_LINEAGE, CPC_COMPOSITE_LINEAGE]
       };
     case 'la-nina':
       return {
         text:
-          'With La Nina conditions present, the Pacific Northwest read rests on what past La Nina events did. Across those events, winter in Idaho, Oregon and Washington has usually run cooler, and some events brought above-normal precipitation, though the USDA Northwest Climate Hub states the precipitation association is not as strong as the temperature one. A deeper snowpack can lead to increased runoff, more reliable summer water availability, and reduced drought severity. ' +
+          'With La Niña conditions present, the Pacific Northwest read rests on what past La Niña events did. Across those events, winter in Idaho, Oregon and Washington has usually run cooler, and some events brought above-normal precipitation, though the USDA Northwest Climate Hub states the precipitation association is not as strong as the temperature one. A deeper snowpack can lead to increased runoff, more reliable summer water availability, and reduced drought severity. ' +
           MODULATORS,
-        source: 'USDA Northwest Climate Hub, La Nina in the Northwest',
+        source: 'USDA Northwest Climate Hub, La Niña in the Northwest',
         sourceUrl: NW_HUB_LA_NINA_URL,
         lineage: [NW_HUB_LINEAGE, CPC_COMPOSITE_LINEAGE]
       };
     default:
       return {
         text:
-          'With neither El Nino nor La Nina conditions present, there is no warm-phase or cool-phase composite to lean on: CPC publishes composites describing the tendencies of each phase, and with neither in place the seasonal read rests on the CPC Seasonal Drought Outlook and on current conditions (snowpack, soil moisture, the U.S. Drought Monitor). ' +
+          'With neither El Niño nor La Niña conditions present, there is no warm-phase or cool-phase composite to lean on: CPC publishes composites describing the tendencies of each phase, and with neither in place the seasonal read rests on the CPC Seasonal Drought Outlook and on current conditions (snowpack, soil moisture, the U.S. Drought Monitor). ' +
           MODULATORS,
         source: 'NOAA CPC ENSO Temperature and Precipitation Composites',
         sourceUrl: CPC_COMPOSITES_URL,
@@ -641,19 +631,27 @@ function tendency(state: IndexState): TendencyRead {
  * LINKS the authority instead of restating it.
  */
 const AUTHORITY_TEXT =
-  'NOAA CPC states the official ENSO status, including any El Nino or La Nina Advisory, in its ENSO Diagnostic Discussion, issued on the second Thursday of each month. That product is the authority on the current status; this read computes the index state from CPC index files and links the discussion rather than restating it.';
+  'NOAA CPC states the official ENSO status, including any El Niño or La Niña Advisory, in its ENSO Diagnostic Discussion, issued on the second Thursday of each month. That product is the authority on the current status; this read computes the index state from CPC index files and links the discussion rather than restating it.';
 
 const PHASE_NAME: Record<EnsoPhase, string> = {
-  'el-nino': 'El Nino',
-  'la-nina': 'La Nina',
+  'el-nino': 'El Niño',
+  'la-nina': 'La Niña',
   neutral: 'neutral'
 };
 
+function sameSeason(a: SeasonalIndexPoint, b: SeasonalIndexPoint): boolean {
+  return a.seas === b.seas && a.year === b.year;
+}
+
 /**
  * Historical-continuity ONI comparison. Operational RONI always controls the
- * phase, while any divergence from the raw index remains explicit.
+ * phase, while any divergence for a shared season remains explicit.
  */
 function oniContinuity(roni: IndexSeries, oni: IndexSeries): string {
+  if (!sameSeason(roni.latest, oni.latest)) {
+    return `The latest historical-continuity Oceanic Niño Index is ${latestStr(oni.latest)}.`;
+  }
+
   const r = roni.latest.anom;
   const o = oni.latest.anom;
   const rStr = seasonalValueStr(roni.latest);
@@ -665,15 +663,15 @@ function oniContinuity(roni: IndexSeries, oni: IndexSeries): string {
   const rConditions = readState(roni).conditions;
   const oConditions = readState(oni).conditions;
   if (oConditions !== rConditions) {
-    return `The historical-continuity Oceanic Nino Index (ONI ${oStr}) reads ${PHASE_NAME[oConditions]} conditions while operational RONI (${rStr}) reads ${PHASE_NAME[rConditions]}; RONI is the CPC primary standard and controls the headline, and the divergence remains visible because ONI retains the background ocean warming influence.`;
+    return `The historical-continuity Oceanic Niño Index (ONI ${oStr}) reads ${PHASE_NAME[oConditions]} conditions while operational RONI (${rStr}) reads ${PHASE_NAME[rConditions]}; RONI is the CPC primary standard and controls the headline, and the divergence remains visible because ONI retains the background ocean warming influence.`;
   }
   if (o > r + 0.1) {
-    return `The historical-continuity Oceanic Nino Index (ONI ${oStr}) is warmer than operational RONI (${rStr}); the divergence remains visible because RONI removes the background ocean warming influence.`;
+    return `The historical-continuity Oceanic Niño Index (ONI ${oStr}) is warmer than operational RONI (${rStr}); the divergence remains visible because RONI removes the background ocean warming influence.`;
   }
   if (o < r - 0.1) {
-    return `The historical-continuity Oceanic Nino Index (ONI ${oStr}) is cooler than operational RONI (${rStr}); the comparison is surfaced without displacing the operational headline.`;
+    return `The historical-continuity Oceanic Niño Index (ONI ${oStr}) is cooler than operational RONI (${rStr}); the comparison is surfaced without displacing the operational headline.`;
   }
-  return `The historical-continuity Oceanic Nino Index agrees closely (ONI ${oStr} versus operational RONI ${rStr}), so the observed-state read does not hinge on their difference.`;
+  return `The historical-continuity Oceanic Niño Index agrees closely (ONI ${oStr} versus operational RONI ${rStr}), so the observed-state read does not hinge on their difference.`;
 }
 
 function monthYear(year: number, month: number): string {
@@ -709,7 +707,7 @@ function nino34Text(series: Nino34Series, retrieved: string): string {
     gap === null
       ? ''
       : `, ${gap} ${gap === 1 ? 'month' : 'months'} behind the snapshot retrieval`;
-  return `The analyzed monthly Nino 3.4 sea surface temperature was ${latest.total.toFixed(2)} degrees Celsius against the CPC climatological adjustment of ${latest.climAdjust.toFixed(2)} degrees Celsius, an anomaly of ${signed(latest.anom)} degrees Celsius (${monthYear(latest.year, latest.month)}, the most recent analyzed month${gapText}). It is the fast-moving monthly companion, not an ENSO phase declaration on its own.`;
+  return `The analyzed monthly Niño 3.4 sea surface temperature was ${latest.total.toFixed(2)} degrees Celsius against the CPC climatological adjustment of ${latest.climAdjust.toFixed(2)} degrees Celsius, an anomaly of ${signed(latest.anom)} degrees Celsius (${monthYear(latest.year, latest.month)}, the most recent analyzed month${gapText}). It is the fast-moving monthly companion, not an ENSO phase declaration on its own.`;
 }
 
 /**
@@ -744,7 +742,7 @@ function nino34WeeklyText(series: Nino34WeeklySeries): string {
   const change = latest.anom - earlier.anom;
   const direction = directionOf(change);
   return (
-    `Across the last ${span} weekly observations the Nino 3.4 sea surface temperature anomaly went from ${signed(earlier.anom, 1)} to ${signed(latest.anom, 1)} degrees Celsius, a change of ${signed(change, 2)} degrees Celsius measured against this application's own ${DIRECTION_BAND.toFixed(1)} degree band for calling a trajectory rather than noise, so across those weeks it is ${WEEKLY_TREND[direction]} (week centred ${weeklyDayText(latest)}, the newest week CPC has posted; this file dates each week at its centre). ` +
+    `Across the last ${span} weekly observations the Niño 3.4 sea surface temperature anomaly went from ${signed(earlier.anom, 1)} to ${signed(latest.anom, 1)} degrees Celsius, a change of ${signed(change, 2)} degrees Celsius measured against this application's own ${DIRECTION_BAND.toFixed(1)} degree band for calling a trajectory rather than noise, so across those weeks it is ${WEEKLY_TREND[direction]} (week centred ${weeklyDayText(latest)}, the newest week CPC has posted; this file dates each week at its centre). ` +
     // vocab-allow: honesty disclaimer, denies being a forecast
     'These are observations of what the ocean surface has already done. They do not declare an ENSO phase, which CPC declares from three-month averages and not from single weeks, and they are not a forecast: they say nothing about the weeks ahead.'
   );
@@ -764,67 +762,6 @@ function soiAgreementText(roni: IndexSeries, soi: SoiSeries): string {
     (conditions === 'el-nino' && value < 0) ||
     (conditions === 'la-nina' && value > 0);
   return `The standardized Southern Oscillation Index (SOI) supporting read is ${reading}; its atmospheric sign ${agrees ? 'agrees' : 'does not agree'} with the operational RONI direction, as an ocean-atmosphere agreement flag only, and it never drives the state declaration.`;
-}
-
-function isIsoDay(value: unknown): value is string {
-  return typeof value === 'string' && ISO_DAY.test(value);
-}
-
-function hasValidPublished(value: Record<string, unknown>): boolean {
-  return value.published === undefined || isIsoDay(value.published);
-}
-
-function isPhase(value: unknown): value is EnsoPhase {
-  return value === 'el-nino' || value === 'la-nina' || value === 'neutral';
-}
-
-function isDirection(value: unknown): value is EnsoDirection {
-  return value === 'strengthening' || value === 'weakening' || value === 'steady';
-}
-
-/**
- * The state block is optional so a snapshot built before 2026-09-02 still
- * loads; when present it must be complete, because a half-filled block would
- * let the headline fall back to the historical episode rule silently.
- */
-function isIndexState(value: unknown): value is IndexState {
-  return (
-    isObject(value) &&
-    isPhase(value.conditions) &&
-    isPhase(value.episode) &&
-    isDirection(value.direction) &&
-    typeof value.emerging === 'boolean' &&
-    typeof value.threshold === 'number' &&
-    Number.isFinite(value.threshold) &&
-    value.threshold > 0 &&
-    typeof value.conditionsRule === 'string' &&
-    typeof value.episodeRule === 'string'
-  );
-}
-
-function isSeasonalIndexPoint(value: unknown): value is SeasonalIndexPoint {
-  return (
-    isObject(value) &&
-    typeof value.seas === 'string' &&
-    Number.isInteger(value.year) &&
-    typeof value.anom === 'number' &&
-    Number.isFinite(value.anom) &&
-    typeof value.preliminary === 'boolean'
-  );
-}
-
-function isIndexSeries(value: unknown): value is IndexSeries {
-  return (
-    isObject(value) &&
-    typeof value.sourceUrl === 'string' &&
-    hasValidPublished(value) &&
-    isPhase(value.phase) &&
-    (value.state === undefined || isIndexState(value.state)) &&
-    isSeasonalIndexPoint(value.latest) &&
-    Array.isArray(value.values) &&
-    value.values.length >= 5 &&
-    value.values.every(isSeasonalIndexPoint)
-  );
 }
 
 function isNino34Point(value: unknown): value is Nino34Point {
@@ -935,21 +872,7 @@ async function loadEnsoSnapshot(signal: AbortSignal): Promise<EnsoSnapshot> {
   // both call this loader independently; this collapses their two fetches
   // into one. The blocks pulled off `json` below are read, not written, so
   // sharing the parsed value is safe.
-  const json = await fetchSharedJsonWithBudget(
-    ENSO_INDICES_SHARED_KEY,
-    URLS.ensoIndicesLocal,
-    { headers: { Accept: 'application/json' } },
-    signal,
-    6000
-  );
-  if (
-    !isObject(json) ||
-    !isIsoDay(json.retrieved) ||
-    !isIndexSeries(json.oni) ||
-    !isIndexSeries(json.roni)
-  ) {
-    throw new Error('malformed ENSO snapshot');
-  }
+  const json = await fetchEnsoIndices(URLS.ensoIndicesLocal, signal);
 
   const nino34 =
     json.nino34 === undefined
@@ -1025,17 +948,23 @@ export async function readEnsoClaims(signal: AbortSignal): Promise<SourceResult>
     const text =
       observedStateText(state, snap.roni.latest, snap.retrieved, age) +
       (stale ? '' : ` ${oniContinuity(snap.roni, snap.oni)}`) +
-      (snap.soi && !stale && companionFresh(snap.soi.published)
+      (snap.soi && !stale && monthlyCompanionFresh(snap.soi)
         ? ` ${soiAgreementText(snap.roni, snap.soi)}`
         : '') +
       snapshotProvenance(snap);
 
+    // The SVG spaces each series by array position, so both axes must match.
+    const chartPeriodsMatch =
+      snap.roni.values.length === snap.oni.values.length &&
+      snap.roni.values.every((point, i) => sameSeason(point, snap.oni.values[i]!));
     const chartSvg = oniLineSvg(snap.roni.values, {
-      title: 'Observed operational RONI and historical-continuity ONI over recent seasons',
-      source: `NOAA CPC RONI and ONI, retrieved ${snap.retrieved}`,
+      title: chartPeriodsMatch
+        ? 'Observed operational RONI and historical-continuity ONI over recent seasons'
+        : 'Observed operational RONI over recent seasons',
+      source: `NOAA CPC ${chartPeriodsMatch ? 'RONI and ONI' : 'RONI'}, retrieved ${snap.retrieved}`,
       primaryLabel: 'RONI',
       guideSource: 'RONI',
-      compare: { values: snap.oni.values, label: 'ONI' }
+      ...(chartPeriodsMatch ? { compare: { values: snap.oni.values, label: 'ONI' } } : {})
     });
 
     // The regional tendency moved to its own cited claim, so this lineage
@@ -1097,11 +1026,11 @@ export async function readEnsoClaims(signal: AbortSignal): Promise<SourceResult>
         ];
 
     // The monthly file posts about every 30 days, so 60 days means CPC skipped an issue and it is no longer the most recent month.
-    const observedCompanionClaims = snap.nino34 && !stale && companionFresh(snap.nino34.published, 60)
+    const observedCompanionClaims = snap.nino34 && !stale && monthlyCompanionFresh(snap.nino34, 60)
       ? [
           makeClaim({
             text: nino34Text(snap.nino34, snap.retrieved),
-            source: 'NOAA CPC analyzed monthly Nino 3.4 sea surface temperature anomaly',
+            source: 'NOAA CPC analyzed monthly Niño 3.4 sea surface temperature anomaly',
             sourceUrl: snap.nino34.sourceUrl,
             product: 'ensoNino34Monthly',
             evidence: 'analyzed',
@@ -1123,17 +1052,17 @@ export async function readEnsoClaims(signal: AbortSignal): Promise<SourceResult>
     // worse than the named absence the cell falls back to.
     const weeklyObservationClaims =
       // The weekly file posts weekly, so 45 days (the soft hedge) means CPC froze it (wksst8110 once sat frozen at HTTP 200).
-      snap.nino34Weekly && !stale && companionFresh(snap.nino34Weekly.published, 45)
+      snap.nino34Weekly && !stale && weeklyCompanionFresh(snap.nino34Weekly)
         ? [
             makeClaim({
               text: nino34WeeklyText(snap.nino34Weekly),
-              source: 'NOAA CPC weekly Nino 3.4 sea surface temperature anomaly',
+              source: 'NOAA CPC weekly Niño 3.4 sea surface temperature anomaly',
               sourceUrl: snap.nino34Weekly.sourceUrl,
               product: 'ensoNino34Weekly',
               evidence: 'analyzed',
               dates: claimDates(snap.retrieved, snap.nino34Weekly.published),
               lineage: [
-                'NOAA CPC weekly Nino-region sea surface temperature file (1991-2020 base period)'
+                'NOAA CPC weekly Niño-region sea surface temperature file (1991-2020 base period)'
               ],
               uncertainty: {
                 kind: 'typical',

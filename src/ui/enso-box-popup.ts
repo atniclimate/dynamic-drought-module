@@ -12,19 +12,19 @@
 import type { ChartDetail, IssuedModel, PopupClock, ValueRow } from './popup-frame';
 import { URLS } from '../config/urls';
 import { standingBriefingDoor } from '../state/place-selection';
-import { ENSO_INDICES_SHARED_KEY, fetchSharedJsonWithBudget } from '../util/fetch';
+import { EnsoIndicesError, fetchEnsoIndices, isIsoDay as isDay } from '../util/enso-indices';
 import { checkPopupHref } from '../util/escape';
 
-const TITLE = 'Nino 3.4 (the ENSO index region)';
+const TITLE = 'Niño 3.4 (the ENSO index region)';
 const ISSUER = 'NOAA Climate Prediction Center';
 const CHART_KEY = 'enso-box-roni';
 const DEG = '°C';
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
 // The index names as the briefing labels them (src/impact/enso.ts).
-const RONI_LABEL = 'Relative Oceanic Nino Index (RONI)';
-const ONI_LABEL = 'Oceanic Nino Index (ONI)';
+const RONI_LABEL = 'Relative Oceanic Niño Index (RONI)';
+const ONI_LABEL = 'Oceanic Niño Index (ONI)';
 const SOI_LABEL = 'Southern Oscillation Index (SOI)';
-const WEEKLY_LABEL = 'Weekly Nino 3.4 sea surface temperature';
+const WEEKLY_LABEL = 'Weekly Niño 3.4 sea surface temperature';
 
 interface SeasonPoint {
   readonly seas: string;
@@ -67,7 +67,6 @@ export type EnsoBoxRead =
 type Obj = Readonly<Record<string, unknown>>;
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
 const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
-const isDay = (v: unknown): v is string => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
 const isMonth = (v: unknown): boolean => Number.isInteger(v) && (v as number) >= 1 && (v as number) <= 12;
 
 function isSeason(v: unknown): v is SeasonPoint {
@@ -77,7 +76,6 @@ function isSeason(v: unknown): v is SeasonPoint {
 function isSeasonal(v: unknown): v is SeasonalIndex {
   return (
     isObj(v) &&
-    typeof v.source === 'string' &&
     typeof v.sourceUrl === 'string' &&
     isSeason(v.latest) &&
     Array.isArray(v.values) &&
@@ -102,8 +100,8 @@ export function readEnsoBoxSnapshot(json: unknown): EnsoBoxSnapshot | null {
   const soiOk = sl !== null && isNum(sl.year) && isMonth(sl.month) && (sl.value === null || isNum(sl.value));
   return {
     retrieved: json.retrieved,
-    roni: json.roni,
-    oni: json.oni,
+    roni: { ...json.roni, source: typeof json.roni.source === 'string' ? json.roni.source : ISSUER },
+    oni: { ...json.oni, source: typeof json.oni.source === 'string' ? json.oni.source : ISSUER },
     ...(weeklyOk ? { nino34Weekly: w as unknown as NonNullable<EnsoBoxSnapshot['nino34Weekly']> } : {}),
     ...(soiOk ? { soi: s as unknown as NonNullable<EnsoBoxSnapshot['soi']> } : {})
   };
@@ -111,15 +109,13 @@ export function readEnsoBoxSnapshot(json: unknown): EnsoBoxSnapshot | null {
 
 /** Read the bundled snapshot (shared transport); rejects on a failed or aborted fetch. */
 export async function loadEnsoBoxSnapshot(signal: AbortSignal): Promise<EnsoBoxRead> {
-  const json = await fetchSharedJsonWithBudget(
-    ENSO_INDICES_SHARED_KEY,
-    URLS.ensoIndicesLocal,
-    { headers: { Accept: 'application/json' } },
-    signal,
-    6000
-  );
-  const snapshot = readEnsoBoxSnapshot(json);
-  return snapshot === null ? { kind: 'unavailable' } : { kind: 'ready', snapshot };
+  try {
+    const snapshot = readEnsoBoxSnapshot(await fetchEnsoIndices(URLS.ensoIndicesLocal, signal));
+    return snapshot === null ? { kind: 'unavailable' } : { kind: 'ready', snapshot };
+  } catch (error) {
+    if (error instanceof EnsoIndicesError) return { kind: 'unavailable' };
+    throw error;
+  }
 }
 
 let current: EnsoBoxRead = { kind: 'loading' };
@@ -201,8 +197,8 @@ export function buildEnsoBoxPopupModel(read: EnsoBoxRead): IssuedModel {
       text: `${w.total.toFixed(1)} ${DEG}, anomaly ${signed(w.anom, 1)} ${DEG}, ${w.day} ${MONTHS[w.month - 1]} ${w.year}`,
       ...(clock ? { clock } : {})
     });
-    if (weekly.basePeriod) qualifications.push(`Weekly Nino 3.4 base period: ${weekly.basePeriod}`);
-    if (weekly.dateMeaning) qualifications.push(`Weekly Nino 3.4 date: ${weekly.dateMeaning}`);
+    if (weekly.basePeriod) qualifications.push(`Weekly Niño 3.4 base period: ${weekly.basePeriod}`);
+    if (weekly.dateMeaning) qualifications.push(`Weekly Niño 3.4 date: ${weekly.dateMeaning}`);
   }
 
   const soi = snap.soi;

@@ -359,7 +359,7 @@ const MINIMAP_PROVENANCE: Readonly<
   heat: () =>
     'National Weather Service HeatRisk is drawn on the main map and is not summarized per framing, so this minimap shades no framing.',
   enso: () =>
-    'The Relative Oceanic Nino Index is a basin-wide index rather than a condition in any framing, so this minimap shades no framing.',
+    'The Relative Oceanic Niño Index is a basin-wide index rather than a condition in any framing, so this minimap shades no framing.',
 };
 
 export function framingMinimapProvenance(

@@ -96,8 +96,8 @@ const BRANCHES: readonly {
   readonly anom: number;
   readonly says: string;
 }[] = [
-  { conditions: 'el-nino', registerId: 'usda-nw-hub-el-nino', anom: 1.36, says: 'past El Nino events' },
-  { conditions: 'la-nina', registerId: 'usda-nw-hub-la-nina', anom: -1.12, says: 'past La Nina events' },
+  { conditions: 'el-nino', registerId: 'usda-nw-hub-el-nino', anom: 1.36, says: 'past El Niño events' },
+  { conditions: 'la-nina', registerId: 'usda-nw-hub-la-nina', anom: -1.12, says: 'past La Niña events' },
   { conditions: 'neutral', registerId: 'cpc-enso-composites', anom: 0.1, says: 'no warm-phase or cool-phase composite' }
 ];
 
@@ -282,7 +282,7 @@ test.describe('DDM-P12-T03: each tilt sentence cites a source and states its sea
     expect(elNino).toContain('can lead to decreased runoff and less summer water availability');
     expect(elNino).toContain('can in turn contribute to drought and increased wildfire risk');
     // Both issuers bound "on record": "in the modern era", "since 1950".
-    expect(elNino).toContain('the three strongest El Ninos on record in the modern era');
+    expect(elNino).toContain('the three strongest El Niños on record in the modern era');
     expect(elNino, 'the El Nino tilt sentence dropped the snowpack counter-evidence').toContain(
       'each produced near-normal Washington snowpack'
     );

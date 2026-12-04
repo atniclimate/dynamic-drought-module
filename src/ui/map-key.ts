@@ -504,7 +504,7 @@ function sstKey(): KeySpec {
       '</span>' +
       '<span class="map-key-item" data-sst-attribution>NASA GIBS GHRSST MUR</span>' +
       // A keyboard door to the box's popup (the box's own title; src/layers/sst-anomaly.ts answers it).
-      '<button type="button" class="map-key-item map-key-door" data-feature-door="nino34">Nino 3.4 (the ENSO index region)</button>' +
+      '<button type="button" class="map-key-item map-key-door" data-feature-door="nino34">Niño 3.4 (the ENSO index region)</button>' +
       flow.html +
       outlooks.html
   };

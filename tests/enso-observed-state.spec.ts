@@ -93,7 +93,7 @@ test.describe('ENSO observed-state repair', () => {
     await expect.soft(chart).toContainText(/Preliminary: plotted value may change/i);
 
     const analyzed = panel.locator('.impact-claim-analyzed', {
-      hasText: 'analyzed monthly Nino 3.4'
+      hasText: 'analyzed monthly Niño 3.4'
     });
     await expect(analyzed.first()).toBeVisible({ timeout: 15_000 });
     await expect(analyzed.first()).not.toContainText(/preliminary/i);
@@ -152,11 +152,11 @@ test.describe('ENSO observed-state repair', () => {
       hasText: 'operational RONI'
     });
     await expect(derived.first()).toBeVisible({ timeout: 30_000 });
-    await expect(derived.first()).toContainText('historical-continuity Oceanic Nino Index');
+    await expect(derived.first()).toContainText('historical-continuity Oceanic Niño Index');
     await expect(derived.first()).toContainText('ocean-atmosphere agreement flag only');
 
     const analyzed = panel.locator('.impact-claim-analyzed', {
-      hasText: 'analyzed monthly Nino 3.4'
+      hasText: 'analyzed monthly Niño 3.4'
     });
     await expect(analyzed.first()).toBeVisible({ timeout: 15_000 });
     await expect(analyzed.first().locator('.impact-claim-badge')).toHaveText('Analyzed');
@@ -165,7 +165,7 @@ test.describe('ENSO observed-state repair', () => {
       panel.locator('.impact-claim', { hasText: 'probabilistic ENSO outlook' })
     ).toHaveCount(0);
     await expect(
-      panel.locator('.impact-claim-chart', { hasText: 'odds of El Nino' })
+      panel.locator('.impact-claim-chart', { hasText: /odds of El Ni[nñ]o/ })
     ).toHaveCount(0);
   });
 
@@ -190,7 +190,7 @@ test.describe('ENSO observed-state repair', () => {
     });
     await expect(derived.first()).toBeVisible({ timeout: 30_000 });
     // The headline is the present-tense onset answer.
-    await expect(derived.first()).toContainText('El Nino conditions are present and strengthening');
+    await expect(derived.first()).toContainText('El Niño conditions are present and strengthening');
     // The historical rule follows, named as historical.
     await expect(derived.first()).toContainText('five consecutive overlapping seasons');
     await expect(derived.first()).toContainText('historical episode classification still reads neutral');
@@ -208,7 +208,7 @@ test.describe('ENSO observed-state repair', () => {
 
     // The Pacific Northwest tendency carries the issuer that states it, and
     // the flat below-normal-snowpack claim is gone (report 13, ENSOSCI-09).
-    const tendency = panel.locator('.impact-claim', { hasText: 'past El Nino events' });
+    const tendency = panel.locator('.impact-claim', { hasText: 'past El Niño events' });
     await expect(tendency.first()).toBeVisible();
     await expect(tendency.first().locator('a')).toHaveAttribute(
       'href',
@@ -239,10 +239,10 @@ test.describe('ENSO observed-state repair', () => {
       hasText: 'operational RONI'
     });
     await expect(derived.first()).toBeVisible({ timeout: 30_000 });
-    await expect(derived.first()).toContainText('La Nina conditions are present and weakening');
+    await expect(derived.first()).toContainText('La Niña conditions are present and weakening');
     await expect(derived.first()).toContainText('episode criterion is met');
 
-    const tendency = panel.locator('.impact-claim', { hasText: 'past La Nina events' });
+    const tendency = panel.locator('.impact-claim', { hasText: 'past La Niña events' });
     await expect(tendency.first()).toBeVisible();
     await expect(tendency.first().locator('a')).toHaveAttribute(
       'href',
@@ -275,7 +275,7 @@ test.describe('ENSO observed-state repair', () => {
     // The uncited forecast-skill assertion is gone; the redirection stays.
     await expect(panel).not.toContainText('offers little long-range signal');
     const tendency = panel.locator('.impact-claim', {
-      hasText: 'neither El Nino nor La Nina conditions present'
+      hasText: 'neither El Niño nor La Niña conditions present'
     });
     await expect(tendency.first()).toBeVisible();
     await expect(tendency.first().locator('a')).toHaveAttribute(

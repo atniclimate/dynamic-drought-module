@@ -223,8 +223,8 @@ function ensoGauge(reading: ClaimReading | null, state: GaugeState): string {
   return indexGaugeSvg({
     value: index ? index.value : null,
     threshold,
-    below: 'La Nina',
-    above: 'El Nino',
+    below: 'La Niña',
+    above: 'El Niño',
     ...(index ? { valueLabel: signedIndex(index.value) } : {}),
     state,
     title: `ENSO index against the CPC thresholds of minus and plus ${threshold}. ${said}`

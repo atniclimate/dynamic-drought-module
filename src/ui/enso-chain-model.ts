@@ -271,8 +271,8 @@ function indexLink(enso: EnsoRead): Built {
       figure: indexGaugeSvg({
         value: reading.value,
         threshold: reading.threshold,
-        below: 'La Nina',
-        above: 'El Nino',
+        below: 'La Niña',
+        above: 'El Niño',
         valueLabel: value,
         state: 'read',
         title: `ENSO index against the CPC thresholds of minus and plus ${reading.threshold}. ${reading.index} ${value}, ${when}: ${headline}.`

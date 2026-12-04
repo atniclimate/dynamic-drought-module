@@ -80,8 +80,8 @@ test('ONI reference guides use historical CPC colors while measured series stay 
     assert.ok(colored.some(tag => tag.includes('"' + color + '"')), color);
   }
   assert.doesNotMatch(svg, /var\(--(?:warn|good|accent)\)/);
-  assert.match(svg, /El Nino \+0\.5/);
-  assert.match(svg, /La Nina -0\.5/);
+  assert.match(svg, /El Niño \+0\.5/);
+  assert.match(svg, /La Niña -0\.5/);
 });
 test('no module in src/impact or src/ui carries a probability plume type, headline or chart', () => {
   // DDM-P4-T07: no issuer machine feed exists (DDM-D06), so the plume code was dead.
@@ -118,8 +118,8 @@ test('S13 guide source is explicit and does not follow arbitrary primary-label w
       assert.ok(casing.includes('stroke-width="1.6"'));
       assert.ok(casing.includes('stroke-dasharray="3 3"'));
     }
-    assert.ok(svg.includes('fill="var(--fg-1)" font-size="7.5" text-anchor="end">El Nino +0.5'));
-    assert.ok(svg.includes('fill="var(--fg-1)" font-size="7.5" text-anchor="end">La Nina -0.5'));
+    assert.ok(svg.includes('fill="var(--fg-1)" font-size="7.5" text-anchor="end">El Niño +0.5'));
+    assert.ok(svg.includes('fill="var(--fg-1)" font-size="7.5" text-anchor="end">La Niña -0.5'));
   }
 });
 test('S13 source-table mutation reaches actual guide markup', () => {

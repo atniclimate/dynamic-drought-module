@@ -495,6 +495,12 @@ test('NWS alerts: a normal activation is unchanged (one read, then the source, l
   assert.deepEqual(seen.layers, ['nws-alerts-fill', 'nws-alerts-outline']);
   assert.ok(seen.legends.includes('nws-alerts'));
   assert.equal(longTimers.size, 1, 'the five-minute refresh is scheduled as before');
+  const drawn = alerts.currentHeatFireSnapshot();
+  assert.ok(drawn);
+  const clock = t.mock.method(Date, 'now', () => drawn.asOf + 299_999);
+  assert.equal(alerts.currentHeatFireSnapshot().asOf, drawn.asOf);
+  clock.mock.mockImplementation(() => drawn.asOf + 300_000);
+  assert.equal(alerts.currentHeatFireSnapshot(), null, 'a delayed map refresh cannot renew an old read');
 });
 
 /** The product names one WWA request asked for. */
@@ -523,6 +529,7 @@ test('NWS alerts: in ENSO the one read asks for exactly the ENSO products and an
   await settle();
   assert.equal(net.calls.length, 1);
   assert.deepEqual(askedFor(net.calls[0]), [...HAZARD_CLUSTERS.enso.alerts.events]);
+  assert.equal(alerts.currentHeatFireSnapshot(), null);
   assert.equal(registry.getStatus('nws-alerts'), 'no-data');
   assert.equal(longTimers.size, 1, 'the five-minute refresh is scheduled');
 });

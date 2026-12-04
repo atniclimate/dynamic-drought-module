@@ -62,7 +62,7 @@ test('a 150 day old snapshot withholds the monthly companion, ONI continuity and
   const claims = await claimsAtAge(150);
   const index = claims.find((c) => c.product === 'ensoIndex');
   assert.ok(index, 'the dated index claim is still present');
-  assert.doesNotMatch(index.text, /Oceanic Nino Index/);
+  assert.doesNotMatch(index.text, /Oceanic Niño Index/);
   assert.doesNotMatch(index.text, /Southern Oscillation Index/);
   assert.equal(claims.some((c) => c.product === 'ensoNino34Monthly'), false);
 });
@@ -70,10 +70,34 @@ test('a 150 day old snapshot withholds the monthly companion, ONI continuity and
 test('a 30 day old snapshot keeps the monthly companion, ONI continuity and SOI agreement', async () => {
   const claims = await claimsAtAge(30);
   const index = claims.find((c) => c.product === 'ensoIndex');
-  assert.match(index.text, /Oceanic Nino Index/);
+  assert.match(index.text, /Oceanic Niño Index/);
   assert.match(index.text, /Southern Oscillation Index/);
   assert.equal(claims.some((c) => c.product === 'ensoNino34Monthly'), true);
 });
+
+for (const period of ['season', 'year']) {
+  test(`ONI and RONI with a different latest ${period} keep their own readings`, async () => {
+    const claims = await claimsAtAge(30, (snap) => {
+      const roni = snap.roni.latest;
+      const oni = {
+        ...snap.oni.latest,
+        seas: period === 'season' ? (roni.seas === 'JFM' ? 'DJF' : 'JFM') : roni.seas,
+        year: period === 'year' ? roni.year - 1 : roni.year,
+        anom: 0.75,
+        preliminary: false
+      };
+      snap.oni.latest = oni;
+      snap.oni.values[snap.oni.values.length - 1] = oni;
+    });
+    const index = claims.find((c) => c.product === 'ensoIndex');
+    assert.match(index.text, /conditions are (present|neutral)/);
+    assert.match(index.text, /Oceanic Niño Index is \+0\.75 \([A-Z]{3} \d{4}\)\./);
+    assert.doesNotMatch(index.text, /divergence|warmer than|cooler than|agrees closely/);
+    assert.match(index.text, /Southern Oscillation Index/);
+    assert.match(index.chartSvg, /data-index-series="primary"/);
+    assert.doesNotMatch(index.chartSvg, /data-index-series="comparison"/);
+  });
+}
 
 test('a frozen companion file is withheld on its own age and does not date the RONI headline', async () => {
   const claims = await claimsAtAge(30, (snap) => {
@@ -81,7 +105,7 @@ test('a frozen companion file is withheld on its own age and does not date the R
   });
   const index = claims.find((c) => c.product === 'ensoIndex');
   assert.match(index.text, /conditions are (present|neutral)/);
-  assert.match(index.text, /Oceanic Nino Index/);
+  assert.match(index.text, /Oceanic Niño Index/);
   assert.equal(claims.some((c) => c.product === 'ensoNino34Monthly'), false);
   assert.equal(claims.some((c) => c.product === 'ensoNino34Weekly'), true);
 });
@@ -96,12 +120,63 @@ test('a monthly file frozen past 60 days is withheld while its headline is fresh
   assert.equal(claims.some((c) => c.product === 'ensoNino34Weekly'), true);
 });
 
+for (const frozen of ['nino34', 'soi']) {
+  test(`an undated ${frozen} table ages independently of a new retrieval and the other monthly table`, async () => {
+    const claims = await claimsAtAge(0, (snap) => {
+      const previousMonth = new Date(dayOffset(0));
+      previousMonth.setUTCDate(0);
+      for (const key of ['nino34', 'soi']) {
+        const series = snap[key];
+        delete series.published;
+        series.latest = {
+          ...series.latest,
+          year: previousMonth.getUTCFullYear() - (key === frozen ? 1 : 0),
+          month: previousMonth.getUTCMonth() + 1
+        };
+        series.values = [series.latest];
+      }
+    });
+    const index = claims.find((c) => c.product === 'ensoIndex');
+    assert.match(index.text, /conditions are (present|neutral)/);
+    assert.equal(index.text.includes('Southern Oscillation Index'), frozen !== 'soi');
+    const monthly = claims.find((c) => c.product === 'ensoNino34Monthly');
+    if (frozen === 'nino34') {
+      assert.equal(monthly, undefined);
+    } else {
+      assert.ok(monthly);
+      assert.equal(monthly.dates.published, undefined);
+    }
+    assert.equal(claims.some((c) => c.product === 'ensoNino34Weekly'), true);
+  });
+}
+
 test('a weekly file frozen past 45 days is withheld while its headline is fresh', async () => {
   const claims = await claimsAtAge(30, (snap) => {
     snap.nino34Weekly.published = dayOffset(60);
   });
   assert.equal(claims.some((c) => c.product === 'ensoNino34Weekly'), false);
   assert.equal(claims.some((c) => c.product === 'ensoNino34Monthly'), true);
+});
+
+test('an undated weekly observation expires as the same snapshot ages', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-22T00:00:00Z') });
+  const setWeeklyTail = (snap) => {
+    const weekly = snap.nino34Weekly;
+    delete weekly.published;
+    const earlier = { ...weekly.values.at(-2), year: 2026, month: 10, day: 25 };
+    weekly.latest = { ...weekly.latest, year: 2026, month: 11, day: 1 };
+    weekly.values = [earlier, weekly.latest];
+  };
+
+  const fresh = await claimsAtAge(0, setWeeklyTail);
+  const weekly = fresh.find((c) => c.product === 'ensoNino34Weekly');
+  assert.ok(weekly);
+  assert.equal(weekly.dates.published, undefined);
+
+  t.mock.timers.tick(30 * 86_400_000);
+  const aged = await claimsAtAge(30, setWeeklyTail);
+  assert.equal(aged.some((c) => c.product === 'ensoNino34Weekly'), false);
+  assert.equal(aged.some((c) => c.product === 'ensoNino34Monthly'), true);
 });
 
 /** Replace the tail of a series' values (and its latest) with these anomalies. */
@@ -133,6 +208,6 @@ for (const [anoms, word] of [
       setTail(snap.roni, [-1.2, -1.1, ...anoms]);
     });
     const index = claims.find((c) => c.product === 'ensoIndex');
-    assert.match(index.text, new RegExp(`La Nina conditions are present and ${word}:`));
+    assert.match(index.text, new RegExp(`La Niña conditions are present and ${word}:`));
   });
 }

@@ -287,7 +287,7 @@ export const HAZARD_CLUSTERS: Record<HazardClusterKey, HazardClusterDef> = {
     // First-use acronym expansion (DG-080 review finding
     // 7): the ruled compact button title stays 'ENSO'; the description
     // (the button's title text) spells the acronym out.
-    description: 'The sea-surface-temperature anomaly display with the current El Nino / Southern Oscillation (ENSO) index snapshot.',
+    description: 'The sea-surface-temperature anomaly display with the current El Niño / Southern Oscillation (ENSO) index snapshot.',
     defaultBasemap: 'satellite',
     recipes: {
       // The shipped SST anomaly surface at every horizon; the ENSO snapshot

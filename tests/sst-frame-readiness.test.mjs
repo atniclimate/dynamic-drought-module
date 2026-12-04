@@ -64,6 +64,10 @@ globalThis.removeEventListener = () => {};
 
 const STAND_INS = new Map([
   [
+    '/src/ui/sst-point-read.ts',
+    'export function readSstClassAt(point) { return globalThis.__rasterReadinessTest.readPoint(point); }'
+  ],
+  [
     '/src/util/frame-stepper.ts',
     'export const FRAME_FADE_MS = 0;\n' +
       'export function prefetchAllowed() { return globalThis.__rasterReadinessTest.prefetch === true; }\n' +
@@ -132,6 +136,28 @@ const mod = await import('../src/layers/sst-anomaly.ts');
 const { registry } = await import('../src/state/registry.ts');
 const { timeline } = await import('../src/state/timeline.ts');
 
+test('an SST click uses the level rendered at that point and withholds a fading or missing tile', () => {
+  const far = { canonical: { z: 2, x: 0, y: 1 }, wrap: 0, key: 'far' };
+  const near = { canonical: { z: 4, x: 12, y: 7 }, wrap: 0, key: 'near' };
+  const tiles = new Map([far, near].map((id) => [id.key, { tileID: id, state: 'loaded', fadeOpacity: 1 }]));
+  const map = {
+    isMoving: () => false,
+    getTerrain: () => null,
+    coveringTiles: () => [near, far],
+    style: { tileManagers: { [DEFAULT_SOURCE]: {
+      getRenderableIds: () => [...tiles.keys()],
+      getTile: (id) => tiles.get(id.key),
+      getTileByID: (key) => tiles.get(key)
+    } } }
+  };
+  assert.equal(mod.displayedSstTileZoom(map, -140, 20, DEFAULT_SOURCE), 2);
+  assert.equal(mod.displayedSstTileZoom(map, 100, 20, DEFAULT_SOURCE), 4);
+  tiles.get(far.key).fadeOpacity = 0.5;
+  assert.equal(mod.displayedSstTileZoom(map, -140, 20, DEFAULT_SOURCE), null);
+  tiles.delete(near.key);
+  assert.equal(mod.displayedSstTileZoom(map, 100, 20, DEFAULT_SOURCE), null);
+});
+
 // ---------------------------------------------------------------------------
 // Part 1: the pure restore decision
 // ---------------------------------------------------------------------------
@@ -190,8 +216,13 @@ class FakeMap {
   getLayer(id) {
     return this.layers.get(id);
   }
-  addLayer(spec) {
-    this.layers.set(spec.id, spec);
+  addLayer(spec, beforeId) {
+    if (beforeId === undefined) this.layers.set(spec.id, spec);
+    else {
+      assert.ok(this.layers.has(beforeId));
+      this.layers = new Map([...this.layers].flatMap(([id, layer]) =>
+        id === beforeId ? [[spec.id, spec], [id, layer]] : [[id, layer]]));
+    }
   }
   removeLayer(id) {
     this.layers.delete(id);
@@ -210,7 +241,9 @@ class FakeMap {
     }
     return undefined;
   }
-  setPaintProperty() {}
+  setPaintProperty(id, prop, value) {
+    this.layers.get(id).paint[prop] = value;
+  }
   getBounds() {
     // A Pacific view that includes the Nino 3.4 box, so no toast is raised.
     return { getWest: () => -200, getEast: () => -80, getSouth: () => -30, getNorth: () => 50 };
@@ -429,7 +462,7 @@ test('the Nino 3.4 label reads from one point at the box centre, so it draws onc
     const data = map.getSource(label.source)?.data;
     assert.equal(data?.geometry?.type, 'Point', 'a polygon source labels each tile piece of the box, twice once zoomed in');
     assert.deepEqual(data.geometry.coordinates, [-145, 0]);
-    assert.equal(data.properties.label, 'Nino 3.4 (the ENSO index region)');
+    assert.equal(data.properties.label, 'Niño 3.4 (the ENSO index region)');
     mod.deactivate(map);
     assert.equal(map.getSource(label.source), undefined, 'the label source is removed with the layer');
   });
@@ -495,7 +528,7 @@ test('switching to Brief stops playback, since desktop Brief hides the time bar 
   }
 });
 
-test('a plain boot stays loading while DescribeDomains is held, even with the latest frame proven, and reads live once the axis answers (M1: the frame proof precedes ready)', async () => {
+test('a plain boot pins the latest date below the box and waits for that source to prove its tiles', async () => {
   const domains = gate();
   await withSst({ answer: async () => (await domains.held, domainsOk()) }, async ({ map, log }) => {
     const activation = mod.activate(map);
@@ -504,6 +537,11 @@ test('a plain boot stays loading while DescribeDomains is held, even with the la
     assert.equal(registry.getStatus(KEY), 'loading', `read ${describe(log.seen)} with the time axis still in flight`);
     domains.release();
     await activation;
+    assert.equal(registry.getStatus(KEY), 'loading', 'the dated source cannot inherit the alias tile verdict');
+    assert.match(map.getSource(DEFAULT_SOURCE).tiles[0], /2026-09-24/);
+    const order = map.getStyle().layers.map(({ id }) => id);
+    assert.ok(order.includes(DEFAULT_LAYER) && order.indexOf(DEFAULT_LAYER) < order.indexOf('nino34-box-fill'));
+    proveLatestFrame(map);
     assert.equal(registry.getStatus(KEY), 'ready', `read ${describe(log.seen)}`);
     assert.equal(timeBars.get(KEY)?.stamp.headline, 'Observed Sep 24, 2026');
   });
@@ -643,6 +681,25 @@ test('a re-activation over a dated frame whose DescribeDomains fails keeps a dat
       assert.equal(registry.getStatus(KEY), 'ready', `read ${describe(log.seen)}`);
     }
   );
+});
+
+test('a failed axis during a buffered step settles the stamped date and waits for its own tiles', async () => {
+  await withSst({ answer: (call) => call === 1 ? domainsOk() : new Response('', { status: 503 }) }, async ({ map }) => {
+    await mod.activate(map);
+    proveLatestFrame(map);
+    timeBars.get(KEY).rail.onStep(1);
+    const dated = frameSource(WINDOW[1]);
+    assert.equal(map.getLayer(dated).paint['raster-opacity'], 0);
+    await mod.activate(map);
+    assert.equal(timeline.sstDate, WINDOW[1]);
+    assert.equal(map.visibilityOf(DEFAULT_LAYER), 'none');
+    assert.ok(map.getLayer(dated).paint['raster-opacity'] > 0);
+    assert.equal(registry.getStatus(KEY), 'loading');
+    map.requestTile(dated, 'proof');
+    map.loadTile(dated, 'proof', true);
+    await settle();
+    assert.equal(registry.getStatus(KEY), 'ready');
+  });
 });
 
 test('a re-activation whose axis no longer lists the retained date steps to the newest frame and states the fallback', async () => {
@@ -828,6 +885,8 @@ test('an sst= date outside the enumerated window clears the link and states the 
       await activation;
 
       assert.equal(timeline.sstDate, null, 'sst= still names a date the axis does not list');
+      assert.equal(registry.getStatus(KEY), 'loading');
+      proveLatestFrame(map);
       assert.ok(
         !log.seen.some((e) => (e.status === 'ready' || e.status === 'degraded') && e.sst !== null),
         `read ${describe(log.seen)}: live while sst= named another date`
@@ -984,6 +1043,7 @@ test('a Nino 3.4 click before the popup frame chunk has painted draws the RONI c
   map.getContainer = () => container;
   mod.bindPopups(map);
   await settle();
+  const clickListenerBaseline = map.listeners.get('click')?.size ?? 0;
   const target = globalThis.__rasterReadinessTest.targets.find((x) => x.layerIds.includes('nino34-box-fill'));
 
   const { model } = target.respond(null, { point: { x: 0, y: 0 }, lngLat: { lng: -145, lat: 0 } }, map);
@@ -995,14 +1055,108 @@ test('a Nino 3.4 click before the popup frame chunk has painted draws the RONI c
   await settle();
   assert.match(figure.html, /<svg class="ddm-chart"/, 'the chart is drawn into the painted figure');
   assert.equal(observers[0].watching, false, 'the watch ends at the paint');
-  assert.equal(map.listeners.get('click')?.size ?? 0, 0, 'and leaves no click listener');
+  assert.equal(map.listeners.get('click')?.size ?? 0, clickListenerBaseline, 'the chart releases its click listener');
 
   // A commit superseded before it paints (the next click): the watch ends and draws nothing later.
   figure = null;
   target.respond(null, { point: { x: 0, y: 0 }, lngLat: { lng: -145, lat: 0 } }, map);
-  map.emit('click');
+  map.emit('click', { lngLat: { lng: -145, lat: 0 } });
   assert.equal(observers[1].watching, false, 'a later click ends the watch');
-  assert.equal(map.listeners.get('click')?.size ?? 0, 0);
+  assert.equal(map.listeners.get('click')?.size ?? 0, clickListenerBaseline);
+});
+
+test('desktop pointer reads clear an old SST row only on known ocean', { timeout: 5_000 }, async (t) => {
+  const events = new EventTarget();
+  for (const method of ['addEventListener', 'removeEventListener', 'dispatchEvent']) {
+    t.mock.method(globalThis, method, events[method].bind(events));
+  }
+  t.mock.method(globalThis, 'matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+  const region = {};
+  const app = { classList: { contains: () => false }, hasAttribute: () => false };
+  const seats = { app, 'panel-region': region, 'shell-region-host': { contains: (node) => node === region } };
+  t.mock.method(document, 'getElementById', (id) => seats[id] ?? null);
+  const previousObserver = globalThis.MutationObserver;
+  globalThis.MutationObserver = class { observe() {} disconnect() {} };
+  const element = () => ({
+    children: [], hidden: false, textContent: '',
+    style: { setProperty() {} }, setAttribute() {}, addEventListener() {},
+    append(...children) { this.children.push(...children); },
+    replaceChildren(...children) { this.children = children; }
+  });
+  document.createElement = element;
+  t.after(() => {
+    delete document.createElement;
+    if (previousObserver === undefined) delete globalThis.MutationObserver;
+    else globalThis.MutationObserver = previousObserver;
+  });
+
+  const snapshot = readFileSync(fileURLToPath(new URL('../public/data/enso-indices.json', import.meta.url)));
+  t.mock.method(globalThis, 'fetch', async (input) => {
+    const url = String(input);
+    if (url.endsWith('data/enso-indices.json')) {
+      return new Response(snapshot, { headers: { 'Content-Type': 'application/json' } });
+    }
+    throw new Error(`unexpected egress from a node test: ${url}`);
+  });
+  t.mock.method(console, 'warn', () => {});
+  let pixel = { status: 'ready', color: '#6b00db', words: 'Cooler than usual' };
+  globalThis.__rasterReadinessTest.readPoint = async () => {
+    if (pixel === null) throw new Error('SST request failed');
+    return pixel;
+  };
+  t.after(() => delete globalThis.__rasterReadinessTest.readPoint);
+  await import('../src/ui/sst-point-read.ts');
+  const { initClusterService } = await import('../src/state/cluster-service.ts');
+  const { mountOceanBox } = await import('../src/ui/ocean-box.ts');
+  const dispose = initClusterService('enso');
+  t.after(dispose);
+  const host = element();
+  mountOceanBox(host);
+  const [row, graph, detail] = host.children;
+  const drawn = new Promise((resolve) => Object.defineProperty(graph.children[1], 'innerHTML', { set: resolve }));
+  events.dispatchEvent(new CustomEvent('ddm:enso-chain', { detail: { mounted: true } }));
+  assert.equal(host.hidden, true);
+
+  const map = new FakeMap();
+  map.addLayer({ id: DEFAULT_LAYER });
+  map.project = ([lng, lat]) => ({ x: lng + 400, y: 180 - lat });
+  map.getTerrain = () => null;
+  map.coveringTiles = () => [];
+  mod.bindPopups(map);
+  const click = (lng, lat) => map.emit('click', { lngLat: { lng, lat }, point: map.project([lng, lat]) });
+
+  click(-165, 10);
+  await drawn;
+  assert.equal(row.hidden, false);
+  assert.equal(row.children[1].textContent, 'Cooler than usual');
+  assert.equal(graph.hidden, false);
+  assert.equal(detail.hidden, false);
+  pixel = { status: 'no-data' };
+  click(-115, 10); // Transparent SST supplies no water evidence.
+  await settle();
+  assert.equal(row.hidden, false);
+  pixel = { status: 'unreadable' };
+  click(-100, 40); // Land, with no rendered SST tile.
+  await settle();
+  assert.equal(row.hidden, false);
+  click(-163, 0); // An unrelated point in the box supplies no water proof.
+  await settle();
+  assert.equal(row.hidden, false);
+  click(-165, 10); // The last successful SST read proved this spot was water.
+  await settle();
+  assert.equal(row.hidden, true);
+
+  pixel = { status: 'ready', color: '#6b00db', words: 'Cooler than usual' };
+  click(-165, 10);
+  await settle();
+  assert.equal(row.hidden, false);
+  pixel = null;
+  click(-145, 0); // Same mapped point as the Key's named water target.
+  await settle();
+  assert.equal(row.hidden, true);
+  assert.equal(host.hidden, false);
+  assert.equal(graph.hidden, false);
+  assert.equal(detail.hidden, false);
 });
 
 // Audit round 2 (R2-25): a second step during the first one's tile wait read
@@ -1093,7 +1247,7 @@ test('the zoom-out toast is judged where the camera settles, never during the fl
       assert.equal(shown.length, 1);
       assert.match(
         shown[0],
-        /Sea surface warmer or cooler than usual, worldwide\. Zoom out to the equatorial Pacific for El Nino and La Nina\./
+        /Sea surface warmer or cooler than usual, worldwide\. Zoom out to the equatorial Pacific for El Niño and La Niña\./
       );
       await mod.activate(map);
       assert.equal(shown.length, 1);

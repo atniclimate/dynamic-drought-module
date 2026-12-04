@@ -542,7 +542,7 @@ export const PRODUCTS: Readonly<Record<ProductKey, ProductDef>> = Object.freeze(
   },
   ensoIndex: {
     key: 'ensoIndex',
-    issuer: 'NOAA CPC Relative Oceanic Nino Index (RONI) and observed ENSO indices',
+    issuer: 'NOAA CPC Relative Oceanic Niño Index (RONI) and observed ENSO indices',
     endpointKey: 'ensoIndicesLocal',
     layerKey: null,
     lane: 'enso',
@@ -571,7 +571,7 @@ export const PRODUCTS: Readonly<Record<ProductKey, ProductDef>> = Object.freeze(
   },
   ensoNino34Monthly: {
     key: 'ensoNino34Monthly',
-    issuer: 'NOAA CPC analyzed monthly Nino 3.4 sea surface temperature anomaly',
+    issuer: 'NOAA CPC analyzed monthly Niño 3.4 sea surface temperature anomaly',
     endpointKey: 'ensoIndicesLocal',
     layerKey: null,
     lane: 'enso',
@@ -579,7 +579,7 @@ export const PRODUCTS: Readonly<Record<ProductKey, ProductDef>> = Object.freeze(
   },
   ensoNino34Weekly: {
     key: 'ensoNino34Weekly',
-    issuer: 'NOAA CPC weekly Nino 3.4 sea surface temperature anomaly',
+    issuer: 'NOAA CPC weekly Niño 3.4 sea surface temperature anomaly',
     endpointKey: 'ensoIndicesLocal',
     layerKey: null,
     lane: 'enso',

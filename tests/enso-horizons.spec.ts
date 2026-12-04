@@ -144,8 +144,8 @@ test('S13 operational RONI reference guides render its own CPC colors in the act
   });
   await expect(chart).toBeVisible();
   for (const [hex, rgb, label] of [
-    ['#e80016', 'rgb(232, 0, 22)', 'El Nino +0.5'],
-    ['#195fe4', 'rgb(25, 95, 228)', 'La Nina -0.5']
+    ['#e80016', 'rgb(232, 0, 22)', 'El Niño +0.5'],
+    ['#195fe4', 'rgb(25, 95, 228)', 'La Niña -0.5']
   ] as const) {
     const guide = chart.locator(`line[stroke="${hex}"]`);
     await expect(guide).toHaveCount(1);
@@ -236,8 +236,8 @@ test.describe('DDM-P12-T02: the ENSO horizons carry distinct source-backed meani
     await openBriefing(page, withoutWeekly());
     const texts = await ensoTexts(page);
 
-    expect(texts.nearTerm).toContain('No weekly Nino 3.4 observation is available');
-    expect(texts.nearTerm).not.toContain('weekly observations the Nino 3.4');
+    expect(texts.nearTerm).toContain('No weekly Niño 3.4 observation is available');
+    expect(texts.nearTerm).not.toContain('weekly observations the Niño 3.4');
     // Absent, not blank, and never a spinner for a source that is not coming.
     await expect(
       ensoCell(page, 'nearTerm').locator('.impact-horizon-note')
@@ -256,8 +256,8 @@ test.describe('DDM-P12-T02: the ENSO horizons carry distinct source-backed meani
     await openBriefing(page, staleSnapshot());
     const texts = await ensoTexts(page);
 
-    expect(texts.nearTerm).toContain('No weekly Nino 3.4 observation is available');
-    expect(texts.nearTerm).not.toContain('weekly observations the Nino 3.4');
+    expect(texts.nearTerm).toContain('No weekly Niño 3.4 observation is available');
+    expect(texts.nearTerm).not.toContain('weekly observations the Niño 3.4');
 
     // The long-range tendency is withheld past the same cutoff, so that cell
     // is an absence too; the current cell degrades to a dated past-tense read

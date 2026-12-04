@@ -169,7 +169,7 @@ export const CELL_ABSENCE: Readonly<
       'No NOAA SPC Day 1-8 Fire Weather Outlook read is available for this selection.',
     heat: 'No near-term heat read is available for this selection.',
     enso:
-      'No weekly Nino 3.4 observation is available for this selection: the briefing reads the CPC weekly Nino-region file here, and it is absent from the current snapshot or too old to report.'
+      'No weekly Niño 3.4 observation is available for this selection: the briefing reads the CPC weekly Niño-region file here, and it is absent from the current snapshot or too old to report.'
   },
   longRange: {
     drought: 'No long-range drought outlook is available for this selection.',

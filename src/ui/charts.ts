@@ -305,8 +305,8 @@ export function oniLineSvg(values: readonly OniPoint[], opts: OniLineOptions): s
     `<line data-index-guide="warm" x1="${padL}" y1="${elY}" x2="${w - padR}" y2="${elY}" stroke="${guideColors.warm}" stroke-width="0.6" stroke-dasharray="3 3"/>` +
     `<line data-index-guide-casing="cold" x1="${padL}" y1="${laY}" x2="${w - padR}" y2="${laY}" stroke="var(--fg-1)" stroke-width="1.6" stroke-dasharray="3 3"/>` +
     `<line data-index-guide="cold" x1="${padL}" y1="${laY}" x2="${w - padR}" y2="${laY}" stroke="${guideColors.cold}" stroke-width="0.6" stroke-dasharray="3 3"/>` +
-    `<text x="${w - padR}" y="${(Number(elY) - 2).toFixed(1)}" fill="var(--fg-1)" font-size="7.5" text-anchor="end">El Nino +0.5</text>` +
-    `<text x="${w - padR}" y="${(Number(laY) + 8).toFixed(1)}" fill="var(--fg-1)" font-size="7.5" text-anchor="end">La Nina -0.5</text>`;
+    `<text x="${w - padR}" y="${(Number(elY) - 2).toFixed(1)}" fill="var(--fg-1)" font-size="7.5" text-anchor="end">El Niño +0.5</text>` +
+    `<text x="${w - padR}" y="${(Number(laY) + 8).toFixed(1)}" fill="var(--fg-1)" font-size="7.5" text-anchor="end">La Niña -0.5</text>`;
 
   // Legend (top-left): a solid swatch for the primary, a dashed swatch for the
   // comparison, each with its current value.
@@ -346,6 +346,141 @@ export function oniLineSvg(values: readonly OniPoint[], opts: OniLineOptions): s
     ? `${opts.title}. Preliminary plotted values may change.`
     : opts.title;
   return `<figure class="ddm-chart-fig">${svgWrap(w, h, accessibleTitle, inner)}</figure>`;
+}
+
+// ---------------------------------------------------------------------------
+// The level against its baseline (the panel's ocean box, owner 2026-12-03)
+// ---------------------------------------------------------------------------
+
+export interface LevelGraphOptions {
+  /** Text alternative. */
+  readonly title: string;
+  /**
+   * The colour scale the history is drawn in: classes with their bounds, in
+   * any order (the one list `sstScaleClasses` in src/ui/sst-anomaly-legend.ts
+   * keeps). The dotted line takes the colour of the class each height falls
+   * in, with no blending between classes.
+   */
+  readonly scale: readonly { readonly low: number; readonly high: number; readonly color: string }[];
+  /** The words on the baseline, for example "baseline". */
+  readonly baselineLabel: string;
+  /** The words beside the newest point, for example "+1.97 °C". The caller words the series' last point. */
+  readonly nowLabel: string;
+  /** The words under the line's two ends, for example "Sep to Nov 2023" and "Aug to Oct 2026". */
+  readonly fromLabel: string;
+  readonly toLabel: string;
+}
+
+let levelGraphSequence = 0;
+
+/**
+ * Render a signed series as its level against a baseline: a thin white
+ * horizontal line for the baseline (zero), the history as one dotted line
+ * coloured by the scale, and the level now as a marked point joined to the
+ * baseline, so how far above or below it stands can be seen at a glance. No
+ * thresholds, no minimum and maximum, no source line: the fuller record is
+ * one press away. Returns the bare `<svg>` with its accessible title (the
+ * caller's own figure and caption go around it), or an empty string for fewer
+ * than two points.
+ */
+export function levelGraphSvg(values: readonly OniPoint[], opts: LevelGraphOptions): string {
+  const pts = values.filter((p) => Number.isFinite(p.anom));
+  if (pts.length < 2) return '';
+
+  // The box is 280 units wide and is drawn about 250 CSS px wide, so type of
+  // 12 units reads as about 11 px. `cap` is the height of a capital letter.
+  const label = 12;
+  const cap = label * 0.72;
+  const w = 280;
+  const h = 120;
+  const padL = 8;
+  const padR = 10;
+  // The newest value's label sits above its marker, or below it, at either
+  // extreme of the range: the top and bottom margins and the headroom on the
+  // range below leave it room there without touching the marker.
+  const padTop = 20;
+  const padBottom = 32;
+  const plotW = w - padL - padR;
+  const plotH = h - padTop - padBottom;
+  const textEdge = w - padR + 4;
+
+  // A symmetric range, so the baseline sits in the middle and a quiet stretch is not magnified.
+  const maxAbs = Math.max(1.5, ...pts.map((p) => Math.abs(p.anom))) * 1.15;
+  const x = (i: number): number => padL + (i / (pts.length - 1)) * plotW;
+  const y = (v: number): number => padTop + (1 - (v + maxAbs) / (2 * maxAbs)) * plotH;
+  const colorAt = (v: number): string =>
+    opts.scale.find((cls) => v + 1e-9 >= cls.low && v + 1e-9 < cls.high)?.color ?? 'var(--fg-1)';
+
+  // One gradient down the plot, a hard step at each class bound: the line's
+  // colour at a height is the scale's colour for the value drawn there.
+  levelGraphSequence += 1;
+  const gradientId = `ddm-level-graph-${levelGraphSequence}`;
+  const offset = (v: number): string => ((maxAbs - v) / (2 * maxAbs)).toFixed(4);
+  const stops = opts.scale
+    .filter((cls) => cls.high > -maxAbs && cls.low < maxAbs)
+    .sort((a, b) => b.low - a.low)
+    .map((cls) => {
+      const top = Math.min(cls.high, maxAbs);
+      const bottom = Math.max(cls.low, -maxAbs);
+      return (
+        `<stop offset="${offset(top)}" stop-color="${escapeHtml(cls.color)}"/>` +
+        `<stop offset="${offset(bottom)}" stop-color="${escapeHtml(cls.color)}"/>`
+      );
+    })
+    .join('');
+  const gradient =
+    `<defs><linearGradient id="${gradientId}" gradientUnits="userSpaceOnUse" ` +
+    `x1="0" y1="${y(maxAbs).toFixed(1)}" x2="0" y2="${y(-maxAbs).toFixed(1)}">${stops}</linearGradient></defs>`;
+
+  const zeroY = y(0);
+  const last = pts[pts.length - 1] as OniPoint;
+  const lastX = x(pts.length - 1).toFixed(1);
+  const lastY = y(last.anom);
+  const nowColor = colorAt(last.anom);
+  const line = pts.map((p, i) => `${x(i).toFixed(1)},${y(p.anom).toFixed(1)}`).join(' ');
+
+  // The newest value's label sits on the far side of its marker from the
+  // baseline, a gap past the marker's radius and outline, clear of the stem.
+  const clear = 3.4 + 0.45 + 3.5;
+  const nowLabelY = last.anom >= 0 ? lastY - clear : lastY + clear + cap;
+
+  // The baseline's label sits a gap off the line, where the history is not:
+  // it slides along the line from the left, above it and then below it, to
+  // the first spot with no point of the history in its way (a point just past
+  // either end counts, for the segment that crosses). With no clear spot it
+  // stays at the left, above. About 0.58 em a character.
+  const labelW = opts.baselineLabel.length * label * 0.58;
+  const step = plotW / (pts.length - 1);
+  const inWay = (left: number, above: boolean): boolean =>
+    pts.some((p, i) => {
+      const py = y(p.anom);
+      const inBand = above ? py >= zeroY - 6 - cap && py <= zeroY : py >= zeroY && py <= zeroY + 6 + cap;
+      return inBand && x(i) >= left - step && x(i) <= left + labelW + step;
+    });
+  const spots: { readonly left: number; readonly above: boolean }[] = [];
+  for (let left = padL; left + labelW <= x(pts.length - 1) - 8; left += 6) {
+    spots.push({ left, above: true }, { left, above: false });
+  }
+  const spot = spots.find((s) => !inWay(s.left, s.above)) ?? { left: padL, above: true };
+  const baselineLabelY = spot.above ? zeroY - 5 : zeroY + 5 + cap;
+
+  // The two end labels share the row under the plot and must not meet: when
+  // both are long they shrink together (about 0.58 em a character, with room between).
+  const endsSize = Math.min(label, (textEdge - padL - 8) / (0.58 * (opts.fromLabel.length + opts.toLabel.length)));
+
+  const inner =
+    gradient +
+    `<line data-level-graph="baseline" x1="${padL}" y1="${zeroY.toFixed(1)}" x2="${w - padR}" y2="${zeroY.toFixed(1)}" stroke="var(--brief-white, #FFFFFF)" stroke-width="1"/>` +
+    `<text x="${spot.left}" y="${baselineLabelY.toFixed(1)}" fill="var(--fg-1)" font-size="${label}">${escapeHtml(opts.baselineLabel)}</text>` +
+    `<polyline data-level-graph="history" points="${line}" fill="none" stroke="url(#${gradientId})" stroke-width="2" ` +
+    `stroke-dasharray="0.1 4" stroke-linecap="round" stroke-linejoin="round"/>` +
+    `<line data-level-graph="now" x1="${lastX}" y1="${zeroY.toFixed(1)}" x2="${lastX}" y2="${lastY.toFixed(1)}" stroke="${escapeHtml(nowColor)}" stroke-width="1.2"/>` +
+    `<circle data-level-graph="now" cx="${lastX}" cy="${lastY.toFixed(1)}" r="3.4" fill="${escapeHtml(nowColor)}" stroke="var(--fg-0)" stroke-width="0.9"/>` +
+    `<text x="${textEdge}" y="${nowLabelY.toFixed(1)}" fill="var(--fg-0)" font-size="${label}" font-weight="600" text-anchor="end">${escapeHtml(opts.nowLabel)}</text>` +
+    `<text x="${padL}" y="${h - 4}" fill="var(--fg-1)" font-size="${endsSize.toFixed(1)}">${escapeHtml(opts.fromLabel)}</text>` +
+    `<text x="${textEdge}" y="${h - 4}" fill="var(--fg-1)" font-size="${endsSize.toFixed(1)}" text-anchor="end">${escapeHtml(opts.toLabel)}</text>`;
+
+  return svgWrap(w, h, opts.title, inner);
 }
 
 // ---------------------------------------------------------------------------
