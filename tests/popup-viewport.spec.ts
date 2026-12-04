@@ -1896,7 +1896,13 @@ test.describe('D1 M23 C1: the place-label popup keeps one usable close control',
  * declared, not accidental. M24 to M26 add each migrated builder's
  * fixture boot here as they shrink the allowance.
  */
+const M26B_IDS: readonly EventStationId[] = ['nws', 'spc', 'power-plant', 'power-line'];
+
 test.describe('D1 M23 PF3: framed heads keep the tier promises (generic over migrated builders)', () => {
+  const migrated = migratedBuilders();
+  const dedicated = new Set<string>(M26B_IDS);
+  const generic = migrated.filter((builder) => !dedicated.has(builder.id));
+
   // Each migrated builder's fixture (tests/frame-fixtures.ts) runs on a fresh
   // page, so its routes and viewport never reach the next builder's.
   async function eachTierFixture(
@@ -1904,12 +1910,9 @@ test.describe('D1 M23 PF3: framed heads keep the tier promises (generic over mig
     missing: string,
     run: (fixture: TierFixture, page: Page) => Promise<void>
   ): Promise<void> {
-    const migrated = migratedBuilders();
     expect(migrated.length).toBe(eligibleBuilders().length - LEGACY_ALLOWANCE.length);
     // M26b has dedicated PF3 rows below that call these same fixture methods.
     // Partition the builders so every contract runs once on its own fresh page.
-    const dedicated = new Set<string>(M26B_IDS);
-    const generic = migrated.filter((builder) => !dedicated.has(builder.id));
     expect(dedicated.size, 'dedicated PF3 IDs are unique').toBe(M26B_IDS.length);
     expect(
       [...generic.map((builder) => builder.id), ...M26B_IDS].sort(),
@@ -1926,10 +1929,7 @@ test.describe('D1 M23 PF3: framed heads keep the tier promises (generic over mig
     // service) is answered 503 with a synthetic text body, so no
     // live service decides a result, for M24's place fixtures and for every
     // batch module TIER_FIXTURES spreads.
-    await context.route(
-      (url) => url.protocol.startsWith('http') && url.hostname !== '127.0.0.1' && url.hostname !== 'localhost',
-      (route) => route.fulfill({ status: 503, contentType: 'text/plain', body: 'Synthetic offline response' })
-    );
+    await holdTierNetwork(context);
     for (const builder of generic) {
       const fixture = TIER_FIXTURES[builder.id];
       if (!fixture) throw new Error(`${builder.id} left LEGACY_ALLOWANCE without a ${missing} fixture here`);
@@ -1949,10 +1949,15 @@ test.describe('D1 M23 PF3: framed heads keep the tier promises (generic over mig
     );
   });
 
-  test('long desktop heads and panel responses preserve required scrolling and close access', { tag: '@landing' }, async ({ context }) => {
-    test.setTimeout(60_000 + 90_000 * migratedBuilders().length);
-    await eachTierFixture(context, 'long-head and panel', (fixture, page) => fixture.longHeadAndPanel(page));
-  });
+  for (const { id } of generic) {
+    test(`long desktop heads and panel responses preserve required scrolling and close access (${id})`, { tag: '@landing' }, async ({ context, page }) => {
+      test.setTimeout(150_000);
+      await holdTierNetwork(context);
+      const fixture = TIER_FIXTURES[id];
+      expect(fixture, `${id}: a long-head and panel fixture`).toBeDefined();
+      await fixture!.longHeadAndPanel(page);
+    });
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -2011,14 +2016,12 @@ import {
   type EventStationId
 } from './frame-fixtures-events-stations';
 
-const M26B_IDS: readonly EventStationId[] = ['nws', 'spc', 'power-plant', 'power-line'];
-
 /**
  * ONE catch-all external-request backstop on the context, before the first
  * page boots (the PF3 rows' own isolation above): gotoApp's context stubs and
  * each fixture's page routes are checked first; anything else is answered 503.
  */
-async function holdM26bNetwork(context: BrowserContext): Promise<void> {
+async function holdTierNetwork(context: BrowserContext): Promise<void> {
   await context.route(
     (url) => url.protocol.startsWith('http') && url.hostname !== '127.0.0.1' && url.hostname !== 'localhost',
     (route) => route.fulfill({ status: 503, contentType: 'text/plain', body: 'Synthetic offline response' })
@@ -2037,7 +2040,7 @@ async function holdM26bNetwork(context: BrowserContext): Promise<void> {
 test.describe('D1 M26b: the NWS, SPC and power heads hold one line per slot', () => {
   test('at 1280x720 each NWS, SPC and power head slot holds one line (the title two)', async ({ context }) => {
     test.setTimeout(60_000 + 60_000 * M26B_IDS.length);
-    await holdM26bNetwork(context);
+    await holdTierNetwork(context);
     for (const id of M26B_IDS) {
       const page = await context.newPage();
       try {
@@ -2077,7 +2080,7 @@ test.describe('D1 M26b: the NWS, SPC and power heads hold one line per slot', ()
  */
 test.describe('D1 M26b: the NWS, SPC and power fixtures keep the PF3 tier promises on their own', () => {
   async function eachM26bFixture(context: BrowserContext, run: (fixture: TierFixture, page: Page) => Promise<void>): Promise<void> {
-    await holdM26bNetwork(context);
+    await holdTierNetwork(context);
     for (const id of M26B_IDS) {
       expect(LEGACY_ALLOWANCE, `${id} has left LEGACY_ALLOWANCE`).not.toContain(id);
       const fixture = EVENT_STATION_TIER_FIXTURES[id];

@@ -29,6 +29,7 @@ import { expect, test, type Page } from './offline-test';
 import { KEY_ELIGIBLE_LABELS } from '../src/config/chip-labels';
 import { HAZARD_CLUSTERS, HAZARD_CLUSTER_KEYS } from '../src/config/clusters';
 import { NADM_CATEGORIES, USDM_CATEGORIES } from '../src/config/palette';
+import { URLS } from '../src/config/urls';
 import {
   awaitQuiescence,
   gotoApp,
@@ -42,8 +43,7 @@ import {
   lineCounts,
   scanFit,
   scanOrphans,
-  type TextFitFinding,
-  type TextLineFinding
+  type TextFitFinding
 } from './text-lines';
 import { HMS_STUB } from './wildfire-fixtures';
 
@@ -125,6 +125,8 @@ const ONE_PIXEL_PNG = Buffer.from(
  */
 async function stubModeSources(page: Page): Promise<void> {
   const emptyCollection = JSON.stringify({ type: 'FeatureCollection', features: [] });
+  // Keep the bundled terrain path and model its remote backup as offline if the local probe fails.
+  await page.route(URLS.hillshadePmtilesFallback, (route) => route.fulfill({ status: 503 }));
   await page.route(
     (url) => url.href.includes('NOAA_Satellite_Smoke_Detection'),
     (route) => route.fulfill({ status: 200, contentType: 'application/geo+json', body: JSON.stringify(HMS_STUB) })
@@ -481,36 +483,21 @@ async function openPlaceResponse(page: Page, sink: string): Promise<void> {
   await settle(page);
 }
 
+async function expectOrphanFree(page: Page, where: string, roots: readonly string[], optional: readonly string[] = []): Promise<void> {
+  const { findings, coverage } = await scanOrphans(page, roots);
+  const coverageGaps = coverage.filter((root) => !optional.includes(root.root) && (root.rendered === 0 || root.words === 0));
+  expect(coverageGaps, `${where}: every required root contains measurable text`).toEqual([]);
+  expect(findings, `${where}:\n${describeFindings(findings)}`).toEqual([]);
+}
+
 for (const viewport of VIEWPORTS) {
   test.describe(`text registration at ${viewport.width}x${viewport.height} (DDM-P10-T12)`, { tag: viewport.width > 1280 ? ['@landing'] : [] }, () => {
     test.use({ viewport });
 
-    test('no block of two or more lines and three or more words ends in a single-word line in the sidebar, the drawers, the map popup and the briefing for WA and CONUS', async ({
-      page
-    }) => {
-      // Offline and deterministic since found-109, this case's green runs
-      // measured 13.9 to 17.3 s at 1280x720 and 40.9 to 50.6 s at 2560x1440,
-      // the slowest (two runs, one worker, 2026-10-04); 150 s keeps three
-      // times the slowest for a slower renderer or a second worker. A missing
-      // stub fails at the next settle in seconds, not here.
-      test.setTimeout(150_000);
-      const findings: TextLineFinding[] = [];
-      // Non-vacuity: every scanned root must render and hold measured words,
-      // except a root the caller names as optional (CONUS has no briefing).
-      const coverageGaps: string[] = [];
-      const scan = async (where: string, roots: readonly string[], optional: readonly string[] = []): Promise<void> => {
-        const { findings: list, coverage } = await scanOrphans(page, roots);
-        for (const f of list) findings.push({ ...f, root: `${where} ${f.root}` });
-        for (const c of coverage) {
-          if (optional.includes(c.root)) continue;
-          if (c.rendered === 0 || c.words === 0) {
-            coverageGaps.push(`${where} ${c.root}: found ${c.found}, rendered ${c.rendered}, words measured ${c.words}`);
-          }
-        }
-      };
-
-      // The sidebar and both drawers, Brief then console, every mode.
-      for (const view of ['brief', 'console'] as const) {
+    for (const view of ['brief', 'console'] as const) {
+      test(`no single-word final lines in the ${view} sidebar and drawers`, async ({ page }) => {
+        // Each mode includes a layer transition and two drawer interactions.
+        test.setTimeout(150_000);
         await gotoApp(page, `?view=${view}`);
         await settle(page);
         if (view === 'brief') {
@@ -519,7 +506,7 @@ for (const viewport of VIEWPORTS) {
           // briefing door (impact-panel-a11y.spec.ts "a region spanning
           // several states shows no briefing trigger"), so its Brief sidebar
           // is what a reader gets; `#impact-panel` is scanned if it renders.
-          await scan('CONUS brief', ['.sidebar', '#impact-panel'], ['#impact-panel']);
+          await expectOrphanFree(page, 'CONUS brief', ['.sidebar', '#impact-panel'], ['#impact-panel']);
         }
         const noDrawer: string[] = [];
         let drawers = 0;
@@ -527,24 +514,26 @@ for (const viewport of VIEWPORTS) {
         for (const mode of modes) {
           const where = `${view}/${mode}`;
           await chooseMode(page, mode);
-          await scan(where, ['.sidebar']);
+          await expectOrphanFree(page, where, ['.sidebar']);
           if (await openKeyDrawer(page, where)) {
             drawers += 1;
-            await scan(where, ['#map-key-content']);
+            await expectOrphanFree(page, where, ['#map-key-content']);
             await closeKeyDrawer(page, where);
           } else {
             noDrawer.push(mode);
           }
           await withMapInformation(page, where, async () => {
-            await scan(where, ['#map-info-panel']);
+            await expectOrphanFree(page, where, ['#map-info-panel']);
           });
         }
         expect(
           drawers,
           `${view}: no rendered mode showed a visible Key trigger, so no Key drawer was scanned (modes: ${modes.join(', ')}; without a drawer: ${noDrawer.join(', ')})`
         ).toBeGreaterThan(0);
-      }
+      });
+    }
 
+    test('no single-word final lines in the WA map popup', async ({ page }) => {
       // The map popup under console (popup-viewport.spec.ts's fixture path:
       // the WA framing and the reservation fixture fill). The panel foot under
       // Brief no longer receives a place (owner, 2026-11-13: a place click in
@@ -552,8 +541,10 @@ for (const viewport of VIEWPORTS) {
       await gotoApp(page, '?region=washington_state&view=console&layers=bia-reservations');
       await waitForLayerSettled(page, 'bia-reservations');
       await openPlaceResponse(page, '.maplibregl-popup-content');
-      await scan('console popup', ['.maplibregl-popup-content']);
+      await expectOrphanFree(page, 'console popup', ['.maplibregl-popup-content']);
+    });
 
+    test('no single-word final lines in the WA briefing', async ({ page }) => {
       // The briefing for WA (DR-109).
       await gotoApp(page, '?view=brief&layers=places&select=state:WA&region=washington_state');
       await expect(page.locator('#impact-panel')).toBeVisible({ timeout: 15_000 });
@@ -563,19 +554,12 @@ for (const viewport of VIEWPORTS) {
       // their lines are judged at the widths a reader gets.
       await expect(page.locator('#impact-panel .briefing-lead')).toBeVisible({ timeout: 15_000 });
       await settle(page);
-      await scan('WA briefing priority', ['#impact-panel']);
+      await expectOrphanFree(page, 'WA briefing priority', ['#impact-panel']);
       // Then the full detail, where a hazard's claims now run two per row.
       await showFullDetail(page);
       await expect(page.locator('.impact-horizons .impact-hazard').first()).toBeVisible();
       await settle(page);
-      await scan('WA briefing', ['#impact-panel']);
-
-      expect(
-        coverageGaps,
-        `a scanned root rendered no measurable text, so its scan read nothing:\n${coverageGaps.join('\n')}` +
-          `\n(findings so far:\n${describeFindings(findings)})`
-      ).toEqual([]);
-      expect(findings, describeFindings(findings)).toEqual([]);
+      await expectOrphanFree(page, 'WA briefing full detail', ['#impact-panel']);
     });
 
     // Visual uniformity wave 1, D4 (2026-11-13): the horizon buttons are equal
@@ -584,7 +568,8 @@ for (const viewport of VIEWPORTS) {
     test('the horizon buttons are equal columns and a title takes at most two lines, inside its button', async ({
       page
     }) => {
-      await gotoApp(page, '?view=brief');
+      // Drought sets the horizon titles. Terrain readiness is independent of their layout.
+      await gotoApp(page, '?view=brief&layers=usdm');
       await settle(page);
       const titles = await lineCounts(page, '.shell-horizon-btn-title');
       expect(titles.length, 'every horizon renders its title').toBeGreaterThan(0);
@@ -604,85 +589,94 @@ for (const viewport of VIEWPORTS) {
       expect(fit.findings, describeFindings(fit.findings)).toEqual([]);
     });
 
-    test('no chrome label or seat text overflows its box', async ({ page }) => {
-      // Measured green the same way (found-109): 8.0 to 10.8 s at 1280x720
-      // and 27.9 to 30.1 s at 2560x1440, the slowest; 90 s keeps three times
-      // the slowest.
-      test.setTimeout(90_000);
-      const failures: TextFitFinding[] = [];
-      // Non-vacuity: every scan must measure at least one visible label, and
-      // the named evidence selectors must be measured somewhere in the case.
-      const measuredTotals: Record<string, number> = {};
-      const scanGaps: string[] = [];
-      const fit = async (where: string): Promise<void> => {
-        const { findings: list, measured } = await scanFit(page, FIT_SELECTORS);
-        for (const f of list) failures.push({ ...f, selector: `${where} ${f.selector}` });
-        let total = 0;
-        for (const [selector, count] of Object.entries(measured)) {
-          measuredTotals[selector] = (measuredTotals[selector] ?? 0) + count;
-          total += count;
-        }
-        if (total === 0) scanGaps.push(`${where}: no chrome label rendered (${JSON.stringify(measured)})`);
-      };
+    test('no chrome label or seat text overflows its box when drought is off', async ({ page }) => {
+      await gotoApp(page, '?view=console&layers=nws-alerts');
+      await waitForLayerSettled(page, 'nws-alerts');
+      const offValue = ".conditions-metric[data-tone='off'] .conditions-value";
+      await expect(page.locator(offValue).first()).toBeVisible();
+      await settle(page);
+      const { findings, measured } = await scanFit(page, FIT_SELECTORS);
+      expect(measured[offValue], 'the scan measured a visible Layer off value').toBeGreaterThan(0);
+      expect(findings, describeFindings(findings)).toEqual([]);
+    });
 
-      // Every KEY_ELIGIBLE_LABELS value and every clusters.ts title in the
-      // chip's own label box, measured in place and restored in the same
-      // evaluate (the chip renders one label at a time). Measured in every
-      // view and mode where the chip renders; the only place it may not is
-      // the one map-key.ts hides by design (the Brief drought host, whose
-      // drawer opens from the docked metric), and a hidden label is never
-      // compared (its 0 of 0 would pass vacuously).
-      const words = [
-        ...Object.values(KEY_ELIGIBLE_LABELS),
-        ...HAZARD_CLUSTER_KEYS.map((key) => HAZARD_CLUSTERS[key].title)
-      ];
-      const chipOverflow: string[] = [];
-      const chipGaps: string[] = [];
-      let chipMeasured = 0;
-      const measureChip = async (where: string): Promise<void> => {
-        const chip = await page.evaluate((labels: string[]) => {
-          const host = document.getElementById('map-key');
-          const hiddenByDesign =
-            host?.dataset.keyMetricTrigger === 'true' && host.dataset.keyDetailsOpen === 'false';
-          const el = document.querySelector<HTMLElement>('#map-key .map-key-chip-label');
-          const rendered = !!el && el.getClientRects().length > 0 && el.clientWidth > 0;
-          if (!el || !rendered) {
-            return { hiddenByDesign, rendered: false, width: el ? el.clientWidth : -1, overflow: [] as string[] };
+    for (const view of ['brief', 'console'] as const) {
+      test(`no chrome label or seat text overflows its box in ${view}`, async ({ page }) => {
+        // Each view boots once and each mode transition has its own deadline.
+        test.setTimeout(90_000);
+        const failures: TextFitFinding[] = [];
+        // Non-vacuity: every scan must measure at least one visible label, and
+        // the named evidence selectors must be measured somewhere in the case.
+        const measuredTotals: Record<string, number> = {};
+        const scanGaps: string[] = [];
+        const fit = async (where: string): Promise<void> => {
+          const { findings: list, measured } = await scanFit(page, FIT_SELECTORS);
+          for (const f of list) failures.push({ ...f, selector: `${where} ${f.selector}` });
+          let total = 0;
+          for (const [selector, count] of Object.entries(measured)) {
+            measuredTotals[selector] = (measuredTotals[selector] ?? 0) + count;
+            total += count;
           }
-          // The desktop label holds parts (swatch, value, text, tag): restore the nodes, not the text.
-          const original = Array.from(el.childNodes);
-          const overflow: string[] = [];
-          for (const text of labels) {
-            el.textContent = text;
-            if (el.scrollWidth > el.clientWidth + 0.5) overflow.push(`"${text}" ${el.scrollWidth} > ${el.clientWidth}`);
+          if (total === 0) scanGaps.push(`${where}: no chrome label rendered (${JSON.stringify(measured)})`);
+        };
+
+        // Every KEY_ELIGIBLE_LABELS value and every clusters.ts title in the
+        // chip's own label box, measured in place and restored in the same
+        // evaluate (the chip renders one label at a time). Measured in every
+        // view and mode where the chip renders; the only place it may not is
+        // the one map-key.ts hides by design (the Brief drought host, whose
+        // drawer opens from the docked metric), and a hidden label is never
+        // compared (its 0 of 0 would pass vacuously).
+        const words = [
+          ...Object.values(KEY_ELIGIBLE_LABELS),
+          ...HAZARD_CLUSTER_KEYS.map((key) => HAZARD_CLUSTERS[key].title)
+        ];
+        const chipOverflow: string[] = [];
+        const chipGaps: string[] = [];
+        let chipMeasured = 0;
+        const measureChip = async (where: string): Promise<void> => {
+          const chip = await page.evaluate((labels: string[]) => {
+            const host = document.getElementById('map-key');
+            const hiddenByDesign =
+              host?.dataset.keyMetricTrigger === 'true' && host.dataset.keyDetailsOpen === 'false';
+            const el = document.querySelector<HTMLElement>('#map-key .map-key-chip-label');
+            const rendered = !!el && el.getClientRects().length > 0 && el.clientWidth > 0;
+            if (!el || !rendered) {
+              return { hiddenByDesign, rendered: false, width: el ? el.clientWidth : -1, overflow: [] as string[] };
+            }
+            // The desktop label holds parts (swatch, value, text, tag): restore the nodes, not the text.
+            const original = Array.from(el.childNodes);
+            const overflow: string[] = [];
+            for (const text of labels) {
+              el.textContent = text;
+              if (el.scrollWidth > el.clientWidth + 0.5) overflow.push(`"${text}" ${el.scrollWidth} > ${el.clientWidth}`);
+            }
+            el.replaceChildren(...original);
+            return { hiddenByDesign, rendered: true, width: el.clientWidth, overflow };
+          }, words);
+          if (chip.rendered) {
+            chipMeasured += 1;
+            for (const o of chip.overflow) chipOverflow.push(`${where} ${o}`);
+          } else if (!chip.hiddenByDesign) {
+            chipGaps.push(`${where}: the chip label (#map-key .map-key-chip-label) does not render (clientWidth ${chip.width})`);
           }
-          el.replaceChildren(...original);
-          return { hiddenByDesign, rendered: true, width: el.clientWidth, overflow };
-        }, words);
-        if (chip.rendered) {
-          chipMeasured += 1;
-          for (const o of chip.overflow) chipOverflow.push(`${where} ${o}`);
-        } else if (!chip.hiddenByDesign) {
-          chipGaps.push(`${where}: the chip label (#map-key .map-key-chip-label) does not render (clientWidth ${chip.width})`);
-        }
-      };
+        };
 
-      // "The drought reading is 'D4 Exceptional Drought' on one line" (design
-      // record section 5 "Fit"): the READING is the Key chip's title (one box,
-      // owner 2026-11-13), its code (`.map-key-chip-value`) beside its category
-      // name (`.map-key-chip-text`); the Key drawer shows code chips only. Read
-      // in every view and mode where the tile renders: the category it draws
-      // as it is, then every palette category (D4 among them) set into the
-      // same two text nodes and restored in the same evaluate, as the chip
-      // check above does. Each must read as one line, code and name on the
-      // same line, with no ellipsis engaged.
-      const readings: DroughtReading[] = [];
-      const readDrought = async (where: string): Promise<void> => {
-        readings.push(await readDroughtReading(page, where));
-      };
+        // "The drought reading is 'D4 Exceptional Drought' on one line" (design
+        // record section 5 "Fit"): the READING is the Key chip's title (one box,
+        // owner 2026-11-13), its code (`.map-key-chip-value`) beside its category
+        // name (`.map-key-chip-text`); the Key drawer shows code chips only. Read
+        // in every view and mode where the tile renders: the category it draws
+        // as it is, then every palette category (D4 among them) set into the
+        // same two text nodes and restored in the same evaluate, as the chip
+        // check above does. Each must read as one line, code and name on the
+        // same line, with no ellipsis engaged.
+        const readings: DroughtReading[] = [];
+        const readDrought = async (where: string): Promise<void> => {
+          readings.push(await readDroughtReading(page, where));
+        };
 
-      // Every mode in Brief (the minimap scale reads per mode) and console.
-      for (const view of ['brief', 'console'] as const) {
+        // The minimap scale reads per mode, so scan every rendered mode in this view.
         await gotoApp(page, `?view=${view}`);
         await settle(page);
         for (const mode of await renderedModes(page)) {
@@ -702,64 +696,53 @@ for (const viewport of VIEWPORTS) {
           await measureChip(where);
           await readDrought(where);
         }
-      }
 
-      // The off state word: console with an event layer on and the drought
-      // surface off (conditions-strip.spec.ts's 'Layer off' fixture).
-      await gotoApp(page, '?view=console&layers=nws-alerts');
-      await waitForLayerSettled(page, 'nws-alerts');
-      await expect(page.locator('.conditions-metric[data-tone="off"] .conditions-value').first()).toBeVisible();
-      await settle(page);
-      await fit('console/alerts');
+        const evidence = [
+          '.shell-cluster-btn',
+          '.map-key-chip-label'
+        ];
+        const unmeasured = evidence.filter((selector) => (measuredTotals[selector] ?? 0) === 0);
+        expect(
+          [...scanGaps, ...unmeasured.map((selector) => `${selector}: measured 0 times in the whole case`)],
+          `a fit scan read nothing; measured per selector: ${JSON.stringify(measuredTotals)}`
+        ).toEqual([]);
 
-      const evidence = [
-        ".conditions-metric[data-tone='off'] .conditions-value",
-        '.shell-cluster-btn',
-        '.map-key-chip-label'
-      ];
-      const unmeasured = evidence.filter((selector) => (measuredTotals[selector] ?? 0) === 0);
-      expect(
-        [...scanGaps, ...unmeasured.map((selector) => `${selector}: measured 0 times in the whole case`)],
-        `a fit scan read nothing; measured per selector: ${JSON.stringify(measuredTotals)}`
-      ).toEqual([]);
+        expect(chipGaps, chipGaps.join('; ')).toEqual([]);
+        expect(chipMeasured, 'the chip label renders and is measured in at least one mode').toBeGreaterThan(0);
+        expect(chipOverflow, chipOverflow.join('; ')).toEqual([]);
 
-      expect(chipGaps, chipGaps.join('; ')).toEqual([]);
-      expect(chipMeasured, 'the chip label renders and is measured in at least one view and mode').toBeGreaterThan(0);
-      expect(chipOverflow, chipOverflow.join('; ')).toEqual([]);
+        // Non-vacuity: the tile rendered a category reading somewhere, its
+        // name is a palette category name paired with that category's code,
+        // and the in-place pass measured D4 "Exceptional drought".
+        const seen = readings.map((r) => `${r.where}: ${r.rendered ? `tone ${r.tone} "${r.code}" "${r.label}"` : `not rendered (${r.why})`}`);
+        const categoryReadings = readings.filter((r) => r.rendered && r.tone === 'data');
+        if (view === 'console' || categoryReadings.length > 0) {
+          const measuredD4 = categoryReadings.some((r) =>
+            r.lines.some((line) => line.code === 'D4' && /^exceptional drought$/i.test(line.label))
+          );
+          expect(measuredD4, `the in-place pass measured D4 Exceptional drought in the reading:\n${seen.join('\n')}`).toBe(true);
+        }
+        const unpaired = categoryReadings.filter(
+          (r) => !DROUGHT_CATEGORIES.some((c) => c.code === r.code && c.label.toLowerCase() === r.label.toLowerCase())
+        );
+        expect(
+          unpaired.map((r) => `${r.where}: "${r.code}" "${r.label}" is not a palette category code and name`),
+          seen.join('\n')
+        ).toEqual([]);
+        const offLine = categoryReadings.flatMap((r) =>
+          r.lines
+            .filter((line) => line.codeLines !== 1 || line.labelLines !== 1 || !line.sameLine || line.ellipsis)
+            .map(
+              (line) =>
+                `${r.where} "${line.code} ${line.label}"${line.rendered ? ' (as rendered)' : ''}: code ${line.codeLines} line(s), ` +
+                `name ${line.labelLines} line(s), same line ${line.sameLine}, ellipsis ${line.ellipsis}`
+            )
+        );
+        expect(offLine, offLine.join('\n')).toEqual([]);
 
-      // Non-vacuity: the tile rendered a category reading somewhere, its
-      // name is a palette category name paired with that category's code,
-      // and the in-place pass measured D4 "Exceptional drought".
-      const seen = readings.map((r) => `${r.where}: ${r.rendered ? `tone ${r.tone} "${r.code}" "${r.label}"` : `not rendered (${r.why})`}`);
-      const categoryReadings = readings.filter((r) => r.rendered && r.tone === 'data');
-      expect(
-        categoryReadings.length,
-        `the Key chip's drought reading (${DROUGHT_READING}) rendered a category in no view and mode:\n${seen.join('\n')}`
-      ).toBeGreaterThan(0);
-      const unpaired = categoryReadings.filter(
-        (r) => !DROUGHT_CATEGORIES.some((c) => c.code === r.code && c.label.toLowerCase() === r.label.toLowerCase())
-      );
-      expect(
-        unpaired.map((r) => `${r.where}: "${r.code}" "${r.label}" is not a palette category code and name`),
-        seen.join('\n')
-      ).toEqual([]);
-      const measuredD4 = categoryReadings.some((r) =>
-        r.lines.some((line) => line.code === 'D4' && /^exceptional drought$/i.test(line.label))
-      );
-      expect(measuredD4, `the in-place pass measured D4 Exceptional drought in the reading:\n${seen.join('\n')}`).toBe(true);
-      const offLine = categoryReadings.flatMap((r) =>
-        r.lines
-          .filter((line) => line.codeLines !== 1 || line.labelLines !== 1 || !line.sameLine || line.ellipsis)
-          .map(
-            (line) =>
-              `${r.where} "${line.code} ${line.label}"${line.rendered ? ' (as rendered)' : ''}: code ${line.codeLines} line(s), ` +
-              `name ${line.labelLines} line(s), same line ${line.sameLine}, ellipsis ${line.ellipsis}`
-          )
-      );
-      expect(offLine, offLine.join('\n')).toEqual([]);
-
-      expect(failures, describeFindings(failures)).toEqual([]);
-    });
+        expect(failures, describeFindings(failures)).toEqual([]);
+      });
+    }
   });
 }
 

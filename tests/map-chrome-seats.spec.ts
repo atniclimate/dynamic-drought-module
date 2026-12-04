@@ -425,9 +425,13 @@ test.describe('the desktop column holds its six seats (D1 M9)', () => {
         await sample('Brief, sidebar open after the round trip');
 
         // A selection, from the URL, on a fresh boot of the same viewport.
-        await gotoApp(page, '?select=state:WA');
-        await settleLayout(page);
-        await sample('select=state:WA');
+        await page.close();
+        const selectedPage = await page.context().newPage();
+        await selectedPage.setViewportSize(viewport);
+        await gotoApp(selectedPage, '?select=state:WA');
+        await expect(selectedPage.getByRole('dialog', { name: 'Washington', exact: true })).toBeVisible();
+        await settleLayout(selectedPage);
+        samples.push(...(await sampleSeats(selectedPage, 'select=state:WA')));
       } finally {
         gate.release();
       }
@@ -937,19 +941,23 @@ test.describe('the chip, TL-0, the pill and the dock hold their D1 M10 seats', (
       const cy = mapBox.y + mapBox.height * 0.5;
       const inspector = page.locator('#hover-inspector');
 
-      const hover = async (): Promise<void> => {
+      const hover = async (readout = inspector): Promise<void> => {
         await expect(async () => {
           await page.mouse.move(cx - 4, cy - 4);
           await page.mouse.move(cx, cy);
-          await expect(inspector, 'hover readout never appeared over the state fill').toBeVisible({
+          await expect(readout, 'expected hover readout never appeared').toBeVisible({
             timeout: 1000
           });
         }).toPass({ timeout: 8000 });
       };
 
       // Phase 1: idle. Only the inspector is up.
-      await hover();
-      await expect(inspector.locator('.hover-item', { hasText: 'Kansas' })).toHaveCount(1);
+      // Keep moving until both fills have painted and the inspector samples them.
+      await hover(
+        inspector
+          .filter({ has: page.locator('.hover-label', { hasText: /^State$/ }) })
+          .filter({ has: page.locator('.hover-label', { hasText: /^Drought$/ }) })
+      );
       let rects = await transientRects(page);
       expect(rects.inspector, 'idle phase: the inspector has no box').not.toBeNull();
       expect(rects.pill, 'idle phase: the pill should not be up yet').toBeNull();

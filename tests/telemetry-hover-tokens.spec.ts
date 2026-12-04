@@ -1,11 +1,20 @@
 import { test, expect } from './offline-test';
-import { gotoApp, waitForLayerSettled } from './helpers';
+import { gotoApp, selectRegion, waitForLayerSettled } from './helpers';
 
 for (const width of [1440, 820]) {
   test('D3 opaque sidebar selection and briefing focus use adopted neutral tokens at ' + width, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     await page.emulateMedia({ reducedMotion: 'reduce' });
-    await gotoApp(page, '?region=washington_state&view=console&layers=none&flow=off');
+    // A quiet place with an unavailable fire read keeps the neutral face.
+    // Allow the default fixture through once we switch to Washington State.
+    let fireReadAvailable = false;
+    await page.route('**/WFIGS_Interagency_Perimeters_Current/**', (route) => {
+      const params = new URLSearchParams(route.request().postData() ?? '');
+      return fireReadAvailable || params.get('resultRecordCount') !== '200'
+        ? route.fallback()
+        : route.fulfill({ status: 503 });
+    });
+    await gotoApp(page, '?region=south_puget_sound&view=console&layers=none&flow=off');
     const sidebar = page.locator('#sidebar');
     // The Quick views chips are retired (v0.7.7); the Drought mode button is
     // the sidebar's pressed selection control that shares their tokens. With
@@ -36,11 +45,26 @@ for (const width of [1440, 820]) {
     await expect(chip).toHaveCSS('color', 'rgb(1, 11, 19)');
     const briefing = sidebar.locator('#region-briefing-btn');
     await expect(briefing).toBeVisible();
+    await expect(briefing).toHaveAttribute('data-brief-fill', 'plain');
     await expect(briefing).toHaveCSS('background-color', 'rgba(255, 255, 255, 0.08)');
     await expect(briefing).toHaveCSS('border-top-color', 'rgb(255, 255, 255)');
     await briefing.hover();
     await expect(briefing).toHaveCSS('background-color', 'rgb(42, 49, 56)');
     await expect(briefing).toHaveCSS('color', 'rgb(232, 236, 240)');
+    await briefing.focus();
+    await expect(briefing).toHaveCSS('outline-color', 'rgb(255, 255, 255)');
+    await expect(briefing).toHaveCSS('box-shadow', 'rgb(1, 11, 19) 0px 0px 0px 4px');
+
+    // The Washington fixture has a fire, so the brief uses the ladder's pulse face.
+    fireReadAvailable = true;
+    await selectRegion(page, 'washington_state');
+    await expect(briefing).toHaveAttribute('data-brief-fill', 'pulse');
+    await expect(briefing).toHaveCSS('background-color', 'rgb(212, 74, 94)');
+    await expect(briefing).toHaveCSS('border-top-color', 'rgb(212, 74, 94)');
+    await expect(briefing).toHaveCSS('animation-name', 'none');
+    await briefing.hover();
+    await expect(briefing).toHaveCSS('background-color', 'rgb(212, 74, 94)');
+    await expect(briefing).toHaveCSS('filter', 'brightness(1.08)');
     await briefing.focus();
     await page.keyboard.press('Tab');
     await briefing.focus();

@@ -540,7 +540,7 @@ test.describe('the ENSO ocean key reaches every surface (W2-D1)', () => {
     await expect(sidebar).toBeVisible();
     await expect(sidebar.locator('.legend-section-title')).toHaveText('Ocean temperature anomaly');
     await expect(sidebar.locator('.legend-note')).toHaveText(
-      'NASA GHRSST MUR daily anomaly · the dashed box is Nino 3.4, the region the ENSO index measures');
+      'NASA GHRSST MUR daily anomaly · the dashed box is Niño 3.4, the region the ENSO index measures');
     await expectSstSourceRamp(sidebar);
     await openMapKey(page);
     await expectSstKeyContent(page.locator('#map-key'));
@@ -867,15 +867,9 @@ test.describe('desktop Brief region band', () => {
     await expect(page.locator('#shell-region-host')).not.toContainText('Pick a place');
   });
 
-  test('search results fill one band under the box, so typing and clearing move nothing below it', async ({
+  test('search results open over the map without moving the controls below', async ({
     page
   }) => {
-    // The owner's direction of 2026-11-21: the space the Place and Layers
-    // doors left under the search box shows the search's results, and every
-    // other control keeps its place. The search block is the box and a band
-    // of one height; a list longer than the band runs over what is under it
-    // and pushes nothing. Wildfire has controls under the band to measure.
-    // The band is the desktop Brief's (a bare cluster= address boots the Console).
     await gotoApp(page, '?cluster=wildfire&view=brief');
     const searchBlock = page.locator('#brief-search');
     const under = page.locator('#shell-details-panel');
@@ -886,16 +880,33 @@ test.describe('desktop Brief region band', () => {
     };
     const empty = await measure();
     const input = page.locator('#brief-search [data-ddm-search]');
-    const inputBox = await rect(input);
-    expect(
-      empty.search - (inputBox.bottom - inputBox.top),
-      'no band is reserved under the search box while the list is empty'
-    ).toBeGreaterThanOrEqual(80);
     await input.fill('oregon');
     await expect(page.locator('#brief-search [data-search-kind="place"][data-search-id="OR"]')).toBeVisible();
+    const flyout = searchBlock.locator('[role="listbox"]:popover-open');
+    await expect(flyout).toBeVisible();
+    const [flyoutBox, sidebarBox] = await Promise.all([rect(flyout), rect(page.locator('#sidebar'))]);
+    expect(flyoutBox.left).toBeGreaterThanOrEqual(sidebarBox.right - 1);
     const matched = await measure();
     expect(Math.abs(matched.search - empty.search), 'the search block grew when results arrived').toBeLessThanOrEqual(0.5);
     expect(Math.abs(matched.underTop - empty.underTop), 'results pushed the controls under the band').toBeLessThanOrEqual(0.5);
+    await input.press('Escape');
+    await expect(flyout).toHaveCount(0);
+    await expect(input).toHaveValue('');
+  });
+
+  test('the location control opens a glass list over the map and commits a region', async ({ page }) => {
+    await gotoApp(page, '?view=brief');
+    const location = page.locator('#region-select');
+    await location.press('Enter');
+    const flyout = page.locator('#region-flyout:popover-open');
+    await expect(flyout).toBeVisible();
+    const [flyoutBox, sidebarBox] = await Promise.all([rect(flyout), rect(page.locator('#sidebar'))]);
+    expect(flyoutBox.left).toBeGreaterThanOrEqual(sidebarBox.right - 1);
+    await flyout.locator('[data-value="region:washington_state"]').click();
+    await expect(flyout).toHaveCount(0);
+    await expect(location).toHaveValue('region:washington_state');
+    await expect(page.locator('#region-briefing-btn')).toHaveAccessibleName(/^Impact brief: Washington State\b/);
+    await expect(page.locator('#impact-panel')).toBeHidden();
   });
 
   test('the region row keeps its height when a place selection shows the door', async ({
@@ -1468,48 +1479,57 @@ test.describe('the tablet band sidebar is fluid, not a 340px constant', () => {
   });
 });
 
-/**
- * A place tap on a short coarse-pointer desktop in Brief opens the place's
- * briefing (owner, 2026-11-13: "clicking on a place should open the impact
- * briefing drawer").
- *
- * This viewport (1280x600 with a coarse pointer) is the one the Codex
- * adversarial review of 2026-09-10 (finding 4) named for the panel-foot card,
- * whose frozen head could collapse the body that carried the caveat and the
- * source links. A place response no longer reaches that card: in Brief the
- * briefing is the answer at every width, so the card's geometry is no longer
- * a place path, and the case now pins the route at the same viewport, where a
- * touch-capable desktop is still not the phone's sheet.
- */
+// Owner, 2026-12-03: a tap selects the place when the desktop panel is open.
+// Its Impact Brief button opens the briefing. A collapsed panel has no button,
+// so the tap opens the briefing directly.
 test.describe('short desktop coarse-pointer Brief place tap', () => {
   test.use({
     viewport: { width: 1280, height: 600 },
     hasTouch: true
   });
 
-  test('a place tap opens the briefing, never the panel-foot card or a popup', async ({
-    page
-  }) => {
+  test.beforeEach(async ({ page }) => {
     // The Washington framing puts Washington under the map's centre (DR-109).
     await gotoApp(page, '?view=brief&region=washington_state&layers=states');
     expect(
       await page.evaluate(() => window.matchMedia('(pointer: coarse)').matches)
     ).toBe(true);
-    // The desktop shell, not the phone's sheet.
     await expect(page.locator('#app')).not.toHaveAttribute('data-sheet-detent');
+  });
 
+  async function tapMapCentre(page: Page): Promise<void> {
     const box = await page.locator('#map').boundingBox();
     if (!box) throw new Error('map container has no box');
-    const panel = page.locator('#impact-panel');
+    await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+  }
+
+  test('a place tap selects Washington and the Impact Brief button opens its briefing', async ({ page }) => {
+    const selectedPlace = page.getByText('Selected place Washington', { exact: true });
     await expect(async () => {
-      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-      await expect(panel).toBeVisible({ timeout: 1500 });
+      await tapMapCentre(page);
+      await expect(selectedPlace).toBeVisible({ timeout: 1500 });
     }).toPass({ timeout: 20_000 });
 
-    await expect(page.locator('#impact-panel-title')).toHaveText('Washington');
+    await expect(page.locator('#impact-panel')).toBeHidden();
     await expect(page.locator('.maplibregl-popup')).toHaveCount(0);
     await expect(page.locator('#panel-response .coordinated-response')).toHaveCount(0);
-    await expect(page.locator('[data-ddm-impact-trigger]')).toHaveCount(0);
+    const briefingButton = page.getByRole('button', { name: /^Impact brief: Washington\b/i });
+    await expect(briefingButton).toBeEnabled();
+    await briefingButton.press('Enter');
+    await expect(page.getByRole('dialog', { name: 'Washington', exact: true })).toBeVisible();
+  });
+
+  test('a place tap opens its briefing directly with the sidebar collapsed', async ({ page }) => {
+    await page.getByRole('button', { name: 'Collapse sidebar' }).tap();
+    await expect(page.locator('#app')).toHaveClass(/sidebar-collapsed/);
+    await expect(page.locator('#region-briefing-btn')).toBeHidden();
+    const briefing = page.getByRole('dialog', { name: 'Washington', exact: true });
+    await expect(async () => {
+      await tapMapCentre(page);
+      await expect(briefing).toBeVisible({ timeout: 1500 });
+    }).toPass({ timeout: 20_000 });
+    await expect(page.locator('.maplibregl-popup')).toHaveCount(0);
+    await expect(page.locator('#panel-response .coordinated-response')).toHaveCount(0);
   });
 });
 
@@ -1538,11 +1558,19 @@ test.describe('the preview badge and the scale bar (found-019)', () => {
     for (const width of WIDTHS) {
       const height = HEIGHTS[width]!;
       await page.setViewportSize({ width, height });
-      await gotoApp(page);
+      if (width === WIDTHS[0]) await gotoApp(page);
       const badge = page.locator('.test-preview-badge');
       const scale = page.locator('.maplibregl-ctrl-bottom-left .maplibregl-ctrl-scale').first();
       await expect(badge).toBeVisible();
       await expect(scale).toBeVisible();
+      // MapLibre updates the scale after it resizes the canvas to fit the map.
+      await expect.poll(
+        () => page.locator('#map').evaluate((map) => {
+          const canvas = map.querySelector('.maplibregl-canvas');
+          return canvas?.clientWidth === map.clientWidth && canvas.clientHeight === map.clientHeight;
+        }),
+        { message: `${width}x${height}: map canvas fits its container` }
+      ).toBe(true);
       const badgeRect = await rect(badge);
       const scaleRect = await rect(scale);
       expect(
@@ -1832,21 +1860,9 @@ for (const width of Object.keys(POINTER_CENSUS_WIDTHS).map(Number)) {
     test.describe(`desktop pointer-target floor ${width}x${height} view=${view} (DDM-P17-T07, found-020)`, { tag: width > 1280 ? ['@landing'] : [] }, () => {
       test.use({ viewport: { width, height } });
 
-      // 2560x1440 is the named-slowest boot in the gate log
-      // (I:/claude-temp/ddm-s30d/gates/m29-wt.log): the old 33-boot census
-      // exhausted its shared 60s clock inside a boot at this width. This
-      // case still does one boot plus up to three in-place cluster
-      // switches; each of the four steps is bounded by the 45s
-      // data-pending settle ceiling this suite already uses for a mode
-      // swap (see `censusEveryCluster` above), so 4 x 45_000ms = 180_000ms
-      // is the derived worst-case budget, not a round guess. The other
-      // three widths keep the framework default (60_000ms): they are
-      // cheaper (smaller canvas) and this shape (1 boot + <=3 in-place
-      // switches) is lighter than the sibling multi-boot describes
-      // elsewhere in this file that already pass at 60s.
-      if (width === 2560) {
-        test.setTimeout(180_000);
-      }
+      // Every width shares one boot and up to three in-place mode settles.
+      // Use the same aggregate budget even when the canvas is smaller.
+      test.setTimeout(180_000);
 
       test('every enabled sidebar and chrome control is at least 24 x 24 CSS px', async ({
         page

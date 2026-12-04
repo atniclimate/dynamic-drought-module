@@ -25,7 +25,7 @@ import type { CensusFixture, CensusHelpers, TierFixture } from './frame-fixtures
 import { expectHeadVisibleBodyScrolls, readCard, settleCard } from './frame-fixtures-fires-labels';
 import { COMPACT_BODY_HEIGHT_PX, FULL_HEIGHT_PX, USABLE_WIDTH_PX, bodyLineReachable, embedRegion, strictHit } from './frame-fixtures-events-stations';
 import { mapClickPoint } from './frame-fixtures-surfaces';
-import { gotoApp, stubCpcSeasonalOutlookMaps, stubCpcSeasonalTempOutlook, waitForLayerSettled } from './helpers';
+import { gotoApp, layerPill, stubCpcSeasonalOutlookMaps, stubCpcSeasonalTempOutlook } from './helpers';
 
 interface OutlookCase {
   /** The layer's national query path (src/layers/cpc-seasonal-read.ts; each day-range service: 0 temperature, 1 precipitation). */
@@ -75,7 +75,7 @@ async function bootOutlook(page: Page, id: string, options: { readonly view?: 'c
     (route) => route.fulfill({ status: 200, contentType: 'application/geo+json', body: JSON.stringify(broadOutlook(c.seasonal)) })
   );
   await gotoApp(page, `?region=washington_state&view=${options.view ?? 'console'}&layers=${id}${options.extra ?? ''}`);
-  await waitForLayerSettled(page, id);
+  await expect(layerPill(page, id), `${id}: the routed national outlook is live`).toHaveText('live', { timeout: 25_000 });
 }
 
 /** The response layer id the map popup currently shows, or null. */
@@ -88,8 +88,8 @@ async function shownResponse(page: Page): Promise<string | null> {
 
 /** Click the map (its centre when uncovered) until the popup shows the outlook's response. */
 async function clickUntilOutlookResponse(page: Page, id: string): Promise<void> {
-  const point = await mapClickPoint(page);
   await expect(async () => {
+    const point = await mapClickPoint(page);
     await page.mouse.click(point.x, point.y);
     await expect
       .poll(() => shownResponse(page), { message: `${id}: a response after a click at ${Math.round(point.x)},${Math.round(point.y)}`, timeout: 1500 })
