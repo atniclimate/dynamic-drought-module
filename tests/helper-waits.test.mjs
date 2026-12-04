@@ -60,9 +60,9 @@ function harness({ read, timing = clock(), seam = null, seamError } = {}) {
       // The DOM read is immediate even when the requested element is absent.
       const value = await read?.(arg);
       reads.push([arg, 'evaluate']);
-      const element = value === null || value === undefined ? null : { getAttribute: () => value };
+      const element = { getAttribute: () => value ?? null };
       return runInNewContext(`(${fn.toString()})(arg)`, {
-        arg, document: { documentElement: element, querySelector: () => element }
+        arg, document: { documentElement: element, querySelector: () => value == null ? null : element }
       });
     }
   };
@@ -103,10 +103,11 @@ test('gotoApp bootIdle:false still skips the boot read', async () => {
 });
 
 test('gotoApp retains pending keys and transports plus the original timeout cause', async () => {
-  const seam = { pendingLayerKeys: ['usdm'], pendingTransportCount: 2, pendingTransportKeys: { frame: 2 } };
+  const seam = { phase: 'booting', pendingLayerKeys: ['usdm'], pendingTransportCount: 2, pendingTransportKeys: { frame: 2 } };
   const h = harness({ read: () => 'booting', seam });
   await assert.rejects(h.gotoApp(h.page), (error) => {
     assert.match(error.message, /pending layer keys = \["usdm"\]/);
+    assert.match(error.message, /Subsequent seam diagnostic: phase = "booting"/);
     assert.match(error.message, /pending shared transports = 2 \(by key: \{"frame":2\}\)/);
     assert.match(error.cause.message, /still "booting" after 10000 ms of answered reads/);
     return true;
@@ -114,11 +115,26 @@ test('gotoApp retains pending keys and transports plus the original timeout caus
   assert.equal(h.timing.now(), 10_000);
 });
 
+test('gotoApp distinguishes the last boot attribute read from a later idle snapshot', async () => {
+  const seam = { phase: 'idle', pendingLayerKeys: [], pendingTransportCount: 0, pendingTransportKeys: {} };
+  for (const phase of ['booting', null]) {
+    const h = harness({ read: () => phase, seam });
+    await assert.rejects(h.gotoApp(h.page, '', { bootIdleBudgetMs: 250 }), (error) => {
+      assert.ok(error.message.includes(`last data-ddm-boot read (null means absent): still ${JSON.stringify(phase)}`));
+      assert.match(error.message, /250 ms of answered reads \(250 ms on the clock; longest read 0 ms\)/);
+      assert.match(error.message, /Subsequent seam diagnostic: phase = "idle"; pending layer keys = \[\]/);
+      return true;
+    });
+    assert.equal(h.reads.length, 1);
+  }
+});
+
 test('gotoApp retains read errors as cause when its diagnostic also fails', async () => {
   const original = new Error('page closed during boot read');
   const h = harness({ read: () => { throw original; }, seamError: new Error('seam unavailable') });
   await assert.rejects(h.gotoApp(h.page), (error) => {
     assert.equal(error.cause, original);
+    assert.match(error.message, /page closed during boot read/);
     assert.match(error.message, /the boot-idle seam could not be read \(seam unavailable\)/);
     return true;
   });

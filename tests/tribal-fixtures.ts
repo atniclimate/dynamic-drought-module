@@ -134,6 +134,7 @@ export function syntheticAiannhBody(): FixtureCollection {
         properties: {
           NAME: 'Synthetic Legal Fixture Area',
           BASENAME: 'Synthetic Legal Fixture',
+          AIANNH: '9102',
           AIANNHCC: 'D1',
           AIANNHNS: '90000001',
           MTFCC: 'G2100',
@@ -148,6 +149,7 @@ export function syntheticAiannhBody(): FixtureCollection {
         properties: {
           NAME: 'Synthetic Statistical Fixture Area (OTSA)',
           BASENAME: 'Synthetic Statistical Fixture',
+          AIANNH: '9103',
           AIANNHCC: 'D6',
           AIANNHNS: '90000002',
           MTFCC: 'G2120',
@@ -157,6 +159,15 @@ export function syntheticAiannhBody(): FixtureCollection {
         geometry: { type: 'Polygon', coordinates: rectRing(-118.0, 46.0, -117.2, 48.6) }
       }
     ]
+  };
+}
+
+function aiannhOutlineFixture(collection: FixtureCollection, url: URL): FixtureCollection {
+  const code = url.searchParams.get('where')?.match(/^AIANNH='(\d{4})'$/)?.[1];
+  if (!code) return collection;
+  return {
+    ...collection,
+    features: collection.features.filter((feature) => feature.properties['AIANNH'] === code)
   };
 }
 
@@ -315,7 +326,12 @@ export async function routeGeojson(page: Page, pattern: string, body: unknown): 
  * harmless: it claims both services and the suite-wide stub defers.
  */
 export async function routeAllTribalFixtures(page: Page): Promise<void> {
-  await routeGeojson(page, AIANNH_ROUTE, syntheticAiannhBody());
+  await routeBoundary(page, AIANNH_ROUTE, (route) =>
+    route.fulfill({
+      contentType: 'application/geo+json',
+      body: JSON.stringify(aiannhOutlineFixture(syntheticAiannhBody(), new URL(route.request().url())))
+    })
+  );
   await routeGeojson(page, BIA_ROUTE, syntheticBiaBody());
 }
 
@@ -384,8 +400,12 @@ export async function installBoundaryStubs(
       }
       const url = route.request().url();
       state.fulfilled.push(url);
-      const collection = fixtureFor(service, state.mode);
-      const wantsEsriJson = new URL(url).searchParams.get('f') === 'json';
+      const requestUrl = new URL(url);
+      const fixture = fixtureFor(service, state.mode);
+      const wantsEsriJson = requestUrl.searchParams.get('f') === 'json';
+      const collection = service === 'aiannh' && !wantsEsriJson
+        ? aiannhOutlineFixture(fixture, requestUrl)
+        : fixture;
       await route.fulfill(
         wantsEsriJson
           ? {

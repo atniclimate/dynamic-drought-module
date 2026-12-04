@@ -61,7 +61,8 @@ const RAW_NAVIGATION = /\.(?:goto|setContent)\s*\(/g;
  * inherits it, but a new Page is still a boot nobody wrote a stub call for
  * and still deserves a review conversation rather than a silent pass.
  */
-const SECOND_PAGE = /\.newPage\s*\(|waitForEvent\s*\(\s*['"]popup['"]|['"]popup['"]\s*\)/g;
+const SECOND_PAGE =
+  /\.\s*(?:newPage\s*\(|(?:waitForEvent|on|once|addListener|prependListener|prependOnceListener)\s*\(\s*(['"`])popup\1\s*[,\)])/g;
 
 /** Any spelling of the two sovereign-boundary services. */
 const BOUNDARY_MARKER =
@@ -245,6 +246,8 @@ const SECOND_PAGE_REASONS = {
     reason:
       'the D1 M24 to M26 frame census (tests/frame-fixtures.ts): one fresh page in the SAME context per migrated builder, so one fixture\'s page routes and viewport never reach the next. Not a popup: each page is created by the spec and booted by its fixture through gotoApp, which installs the suite stubs (the same stub story as the census boots before them), and each fixture routes its own data.'
   },
+  'tests/map-chrome-seats.spec.ts':
+    'the spec closes its first page before opening a fresh page for the selection boot, so it can compare seat positions across boots without sharing page routes or keeping both maps running. The fresh page inherits the offline context and boots through gotoApp with the same suite stubs.',
   'tests/popup-viewport.spec.ts': {
     reason:
       'the D1 M23 PF3 tier rows over migrated builders (tests/frame-fixtures.ts): one fresh page in the SAME context per migrated builder, so one fixture\'s page routes and viewport never reach the next. Not a popup: each page is created by the spec and booted by its fixture through gotoApp, which installs the suite stubs; a fixture routes its own data and never clicks an external link (the source links are hit-tested, not followed).'
@@ -402,6 +405,35 @@ test('every browser module boots through gotoApp, or records why it does not', a
       `${key} needs a real reason, not a placeholder`
     );
   }
+});
+
+test('the second Page scan recognizes creation and event consumers', () => {
+  assert.equal(
+    countOutsideComments(
+      `
+      const page = await context.newPage();
+      const popup = page.waitForEvent(
+        'popup'
+      );
+      page.on('popup', handlePopup);
+      page.once("popup", handlePopup);
+    `,
+      SECOND_PAGE
+    ),
+    4
+  );
+  assert.equal(
+    countOutsideComments(
+      `
+      if (door === 'popup') await expect(popup).toHaveCount(0);
+      page.getByRole('popup');
+      page.waitForEvent('load');
+      context.on('page', installStubs);
+    `,
+      SECOND_PAGE
+    ),
+    0
+  );
 });
 
 test('no browser module opens a second Page without recording why', async () => {

@@ -1,5 +1,6 @@
 import { test, expect, type Page, type Route } from './offline-test';
 
+import { URLS } from '../src/config/urls';
 import { gotoApp, layerPill, waitForLayerSettled } from './helpers';
 import { BOUNDARY_HOSTS, boundaryStubLog, isBoundaryRequestUrl } from './tribal-fixtures';
 import { NIFC_STUB, isNifcRequestUrl, nifcStubLog } from './wildfire-fixtures';
@@ -248,6 +249,38 @@ async function expectNoWfigsEscaped(page: Page, seen: readonly string[]): Promis
 }
 
 test.describe('every suite boot answers the NIFC WFIGS service from a deterministic fixture', () => {
+  test('the default fixture answers scoped WFIGS feature POSTs', async ({ page }) => {
+    await gotoApp(page, '?layers=places');
+    const queryUrl = `${URLS.nifcFires}/query?f=geojson`;
+    const pageFields = { returnGeometry: 'true', resultOffset: '0', resultRecordCount: '1' };
+    const post = (form: Record<string, string>) => page.evaluate(async ({ url, fields }) => {
+      const response = await fetch(url, { method: 'POST', body: new URLSearchParams(fields) });
+      return { status: response.status, json: await response.json() };
+    }, { url: queryUrl, fields: form });
+    const envelope = { geometryType: 'esriGeometryEnvelope', geometry: '-122,44,-119,47' };
+    const butte = NIFC_STUB.features[1]!;
+
+    const first = await post({ ...envelope, ...pageFields });
+    expect(first).toMatchObject({ status: 200, json: { features: [NIFC_STUB.features[0]], exceededTransferLimit: true } });
+    const last = await post({ ...envelope, ...pageFields, resultOffset: '1' });
+    expect(last).toMatchObject({ status: 200, json: { features: [butte], exceededTransferLimit: false } });
+
+    const point = await post({ ...pageFields, geometryType: 'esriGeometryPoint', geometry: '-119.6,46.3' });
+    expect(point).toMatchObject({ status: 200, json: { features: [butte], exceededTransferLimit: false } });
+    const outline = { geometryType: 'esriGeometryPolygon', geometry: JSON.stringify({ rings: [[
+      [-120, 46], [-120, 47], [-119, 47], [-119, 46], [-120, 46]
+    ]] }) };
+    const scoped = await post({ ...outline, ...pageFields });
+    expect(scoped).toMatchObject({ status: 200, json: { features: [butte], exceededTransferLimit: false } });
+    const attributes = await post({ ...outline, returnGeometry: 'false', resultRecordCount: '50' });
+    expect(attributes).toMatchObject({ status: 200, json: { features: [{ ...butte, geometry: null }] } });
+
+    const count = await post({ ...envelope, returnCountOnly: 'true' });
+    expect(count).toEqual({ status: 200, json: { count: 0 } });
+    const unknown = await post({ ...envelope, geometryType: 'unknown', ...pageFields });
+    expect(unknown).toMatchObject({ status: 400, json: { error: { message: 'Unknown test WFIGS request' } } });
+  });
+
   test('a bare national Wildfire boot issues no live WFIGS request', async ({ page }) => {
     const seen = watchNifcRequests(page);
     // No page route for WFIGS and no region pin: the national default camera.

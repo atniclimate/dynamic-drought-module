@@ -495,7 +495,7 @@ export async function gotoApp(
   // current-perimeters service from the deterministic fixture, whatever the
   // query string names. Under the national default region an unrouted
   // Wildfire boot used to wait on the live national payload. See
-  // `installDefaultNifcStub`'s own comment for the three request kinds, the
+  // `installDefaultNifcStub`'s own comment for the supported queries, the
   // opt-out, and why a spec's own `page.route` for WFIGS still wins.
   await installDefaultNifcStub(page, options.nifc ?? 'fixture');
   // The BC Wildfire Service beside it (src/layers/bcws-fires.ts and the
@@ -595,7 +595,7 @@ export async function gotoApp(
         () => page.evaluate(() => document.documentElement.getAttribute('data-ddm-boot')),
         (value) => value === 'idle',
         bootIdleBudgetMs,
-        'boot-idle never reached "idle"'
+        'last data-ddm-boot read (null means absent)'
       );
     } catch (err) {
       let diagnostic: string;
@@ -605,14 +605,15 @@ export async function gotoApp(
           seam === null
             ? 'window.__ddm is not installed (markBooting has not run; a pre-boot ' +
               'navigation or a page that is not the app)'
-            : `pending layer keys = ${JSON.stringify(seam.pendingLayerKeys)}; ` +
+            : `phase = ${JSON.stringify(seam.phase)}; pending layer keys = ${JSON.stringify(seam.pendingLayerKeys)}; ` +
               `pending shared transports = ${seam.pendingTransportCount} ` +
               `(by key: ${JSON.stringify(seam.pendingTransportKeys)})`;
       } catch (evalErr) {
         diagnostic = `the boot-idle seam could not be read (${(evalErr as Error).message})`;
       }
       throw new Error(
-        `boot-idle never reached "idle" within the ${bootIdleBudgetMs / 1_000} s answered-read budget; ${diagnostic}.`,
+        `Boot-idle wait failed (${bootIdleBudgetMs / 1_000} s answered-read budget): ${String(err)}. ` +
+          `Subsequent seam diagnostic: ${diagnostic}.`,
         { cause: err }
       );
     }
