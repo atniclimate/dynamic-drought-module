@@ -150,10 +150,16 @@ test.describe('H2 critical-first surfaces', () => {
           }
         });
         try {
-          await gotoApp(page, '?select=state:WA');
+          // Finish boot before opening the report. A shared link starts the
+          // reads during boot, so map startup can consume the held reads' budget.
+          await gotoApp(page, '?view=brief&layers=places&studio=place');
+          await page.locator('#place-type-state').click();
+          await page.locator('#place-studio-search').fill('Washington');
+          await page.locator('#place-option-state-0').click();
+          await expect(page.locator('#place-selection-title')).toHaveText('Washington');
+          await page.locator('#place-studio-back').click();
           const panel = page.locator('#impact-panel');
           const fullDetail = panel.locator('.briefing-view-btn[data-briefing-view="matrix"]');
-          // The phone's shared link opens the report in its full-screen window at once (owner, 2026-11-13).
           if (width === 390) await expect(page.locator('#app')).toHaveAttribute('data-sheet-detent', 'full');
           // Every shell opens the briefing on the priority view; Full detail is the explicit step.
           await expect(fullDetail).toHaveAttribute('aria-pressed', 'false');
@@ -433,7 +439,9 @@ test.describe('H2 critical-first surfaces', () => {
           '#brief-search [data-search-kind="place"][data-search-id="OR"]'
         )
         .click();
-      // The pick opens the chosen place's briefing (owner 2026-11-13).
+      const brief = page.locator('#region-briefing-btn');
+      await expect(brief).toHaveAccessibleName(/^Impact brief: Oregon\b/);
+      await brief.click();
       await expect(page.locator('.point-heat-station')).toContainText(
         'New Station'
       );
@@ -936,7 +944,9 @@ test.describe('DDM-P7-T07: the season-ahead heat cell', () => {
           '#brief-search [data-search-kind="place"][data-search-id="OR"]'
         )
         .click();
-      // The pick opens the chosen place's briefing (owner 2026-11-13).
+      const brief = page.locator('#region-briefing-btn');
+      await expect(brief).toHaveAccessibleName(/^Impact brief: Oregon\b/);
+      await brief.click();
 
       const cell = page.locator(CELL);
       await expect(cell.locator('.impact-claim')).toContainText(

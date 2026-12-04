@@ -431,25 +431,19 @@ test.describe('U1 the report in print', () => {
       };
     });
 
-    // Hold the F3 resource-catalog rehydrate request so its landing (and the
-    // `refreshOpenBriefing` call inside `rehydrateResourcesFromCatalog`,
-    // src/ui/impact-panel-runtime.ts) happens exactly when this test
-    // releases it, deterministically between beforeprint and afterprint,
-    // rather than racing the print pass: `tests/impact-panel-a11y.spec.ts`
-    // holds this same request the same way for its own "survives a briefing
-    // refresh" case, and that call is the one landing that both
-    // `loadFederalResources` and `resourcesForIdentity` await before calling
-    // `refreshOpenBriefing`.
+    // Let the map finish booting before opening the briefing so the held
+    // catalog request's fetch budget starts with the briefing.
+    await gotoApp(page, '?region=washington_state&view=console');
     let releaseResources: () => void = () => {};
     const resourcesHeld = new Promise<void>((resolve) => {
       releaseResources = resolve;
     });
-    await page.route(/\/data\/resources\//, async (route) => {
+    await page.route('**/data/resources/federal.json', async (route) => {
       await resourcesHeld;
       await continueLocalRoute(route);
     });
 
-    await gotoApp(page, '?select=state:WA');
+    await page.locator('#region-briefing-btn').press('Enter');
 
     const panel = page.locator('#impact-panel');
     await expect(panel).toBeVisible({ timeout: 15_000 });
@@ -477,14 +471,12 @@ test.describe('U1 the report in print', () => {
     await page.emulateMedia({ media: 'print' });
     await expect(panel.locator('details:not([open]):not(.point-heat-series)')).toHaveCount(0);
 
+    const catalogLink = panel.getByRole('link', { name: /^Tribal Community Resilience program\b/ });
+    await expect(catalogLink).toHaveCount(0);
     // Release the held resource-catalog request now that print has started:
     // its landing replaces the whole briefing body mid-print.
     releaseResources();
-    // A fresh DOM read, not a sleep: this known WA fixture row appears only
-    // once the resource-catalog refresh has actually landed and re-rendered.
-    await expect(
-      panel.getByRole('link', { name: 'Drought relief and recovery information' })
-    ).toBeVisible();
+    await expect(catalogLink).toBeVisible();
 
     // The refresh replaced every disclosure node; every one of them must
     // still be open for print, including the ones it just re-rendered.

@@ -295,6 +295,27 @@ test('an answered-read wait still fails at its budget when the state never comes
 });
 
 test.describe('W3/W4 browser truth', () => {
+  test('interrupting the fly to a fire leaves a later manual 3D entry unclaimed', async ({ page }) => {
+    test.setTimeout(120_000);
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await stubWildfireFeeds(page);
+    await stubDeepTerrainArchive(page);
+    await gotoApp(page, '?region=washington_state&cluster=wildfire&view=console');
+    const row = page.locator('#region-indicators .brief-row--fire').filter({ hasText: 'Synthetic Butte' });
+    await expect(row).toBeVisible();
+    // Dispatch in one browser turn so input reaches the map before the animated fit lands.
+    await row.evaluate((button: HTMLButtonElement) => {
+      button.click();
+      document.querySelector('.maplibregl-canvas')!.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    });
+    const toggle = page.locator(TOGGLE);
+    await expect(toggle).toHaveAttribute('aria-pressed', 'false');
+    await toggle.click();
+    await stampReaches(page, fire3dStamp, 'active', 30_000, 'the manual scene never stamped active');
+    await expect(row).toHaveAttribute('aria-pressed', 'false');
+    await expect(toggle).toHaveAttribute('aria-pressed', 'true');
+  });
+
   test('the desktop toggle activates the 3D scene with the volume legend, then exits cleanly', async ({
     page
   }) => {

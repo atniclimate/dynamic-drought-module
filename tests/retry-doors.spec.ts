@@ -87,6 +87,12 @@ async function useDoor(page: Page, door: string): Promise<void> {
 }
 
 test.describe('found-075: explicit doors retry a failed checked layer', () => {
+  test.beforeEach(async ({ page }) => {
+    // Keep the desktop controls while isolating the map layer's requests from the
+    // separate place readings, which send the same WWA query as the layer.
+    await page.route(/\/desktop-brief-[^/?]+\.js(?:\?|$)/, (route) => route.abort());
+  });
+
   for (const door of ['conditions strip', 'Alerts pane', 'catalog checkbox', 'catalog keyboard'] as const) {
     test(`${door} retries without withdrawing the committed layer, mode or URL`, async ({ page }) => {
       if (door === 'Alerts pane') await page.setViewportSize({ width: 390, height: 844 });
@@ -223,4 +229,49 @@ test.describe('found-075: explicit doors retry a failed checked layer', () => {
       gate.release();
     }
   });
+});
+
+test('the desktop conditions strip retries while the place briefing also reads alerts', async ({ page }) => {
+  let startupReads = 0;
+  let retryReads = 0;
+  let retrying = false;
+  let release = (): void => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route((url) => url.pathname.endsWith(WWA_QUERY), async (route) => {
+    if (!retrying) {
+      startupReads += 1;
+      return route.abort();
+    }
+    retryReads += 1;
+    await held;
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/geo+json',
+      body: JSON.stringify(NWS_WWA_EMPTY)
+    });
+  });
+  try {
+    await bootFailedHeat(page);
+    // The layer's failed activation does not retry by itself. The other startup
+    // request comes from the place briefing's independent read.
+    await expect.poll(() => startupReads).toBeGreaterThanOrEqual(2);
+    const before = await search(page);
+    await expectTileAction(page, 'Retry');
+
+    retrying = true;
+    await alertsTile(page).click();
+    await expect.poll(() => retryReads).toBeGreaterThan(0);
+    await expect(layerPill(page, ALERTS)).toHaveClass(/\bloading\b/);
+    await expectHeatIntent(page);
+    expect(await search(page)).toBe(before);
+
+    release();
+    await waitForLayerSettled(page, ALERTS);
+    await expect(layerPill(page, ALERTS)).toHaveClass(/\bno-data\b/);
+    await expectHeatIntent(page);
+    expect(await search(page)).toBe(before);
+    await expectTileAction(page, 'Key');
+  } finally {
+    release();
+  }
 });

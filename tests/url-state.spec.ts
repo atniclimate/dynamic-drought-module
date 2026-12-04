@@ -364,23 +364,8 @@ test.describe('URL as state', () => {
     expect(await search(page)).toContain('embed=true');
   });
 
-  test('a desktop bare boot is open while the embed stays closed', async ({ page }) => {
-    // DDM-P10-T07 part 1: the stable-position rule (2026-09-13) covers
-    // where the sidebar sits, not whether it starts open; at 721 CSS px and
-    // wider, index.html no longer ships the collapsed class, so a bare boot
-    // (and every hazard cluster's own boot) opens with the sidebar expanded.
-    // The embed exit is untouched: an embed boot forces the column closed
-    // regardless of this default (app.css :377-382, :398-402).
-    const app = page.locator('#app');
-    const sidebar = page.locator('#sidebar');
-    const collapseBtn = page.locator('#sidebar-collapse');
-    const expandBtn = page.locator('#sidebar-expand');
-
-    // The four desktop/tablet viewports named in the launch prompt. Looping
-    // every cluster boot at every viewport would push this well past a
-    // sane runtime, so the full open/collapse/reopen assertion set runs at
-    // all four viewports on a bare boot, and the per-cluster leg below runs
-    // at one representative viewport (1280x720).
+  test.describe('desktop sidebar defaults', () => {
+    // Exercise each independent URL entry with its own boot budget.
     const viewports = [
       { width: 1280, height: 720 },
       { width: 1440, height: 900 },
@@ -389,75 +374,69 @@ test.describe('URL as state', () => {
     ];
 
     for (const viewport of viewports) {
-      await page.setViewportSize(viewport);
-      await gotoApp(page);
+      test(`bare boot opens at ${viewport.width}x${viewport.height}`, async ({ page }) => {
+        const app = page.locator('#app');
+        const sidebar = page.locator('#sidebar');
+        const collapseBtn = page.locator('#sidebar-collapse');
+        const expandBtn = page.locator('#sidebar-expand');
 
-      await expect(app).not.toHaveClass(/\bsidebar-collapsed\b/);
+        await page.setViewportSize(viewport);
+        await gotoApp(page);
 
-      // The sidebar's rendered width must match the app-shell's own
-      // computed grid column (var(--sidebar-w) resolved for this
-      // viewport, 340px above 1024 and a clamp() as low as 334px in the
-      // 721-1024 band), not a literal constant.
-      const [sidebarBox, gridColumns] = await Promise.all([
-        sidebar.boundingBox(),
-        page.evaluate(() => {
-          const el = document.getElementById('app');
-          return el ? getComputedStyle(el).gridTemplateColumns : '';
-        })
-      ]);
-      expect(sidebarBox, `${viewport.width}x${viewport.height}: #sidebar has no box`).not.toBeNull();
-      const expectedWidth = parseFloat(gridColumns.split(' ')[0] ?? '');
-      expect(
-        Number.isNaN(expectedWidth),
-        `${viewport.width}x${viewport.height}: could not read the grid column width`
-      ).toBe(false);
-      expect(
-        Math.abs(sidebarBox!.width - expectedWidth),
-        `${viewport.width}x${viewport.height}: sidebar width ${sidebarBox!.width} vs grid column ${expectedWidth}`
-      ).toBeLessThanOrEqual(1);
+        await expect(app).not.toHaveClass(/\bsidebar-collapsed\b/);
 
-      await expect(expandBtn, `${viewport.width}x${viewport.height}: expand hidden on open`).toBeHidden();
-      await expect(collapseBtn, `${viewport.width}x${viewport.height}: collapse visible on open`).toBeVisible();
+        // The rendered width follows the grid column at this viewport.
+        const [sidebarBox, gridColumns] = await Promise.all([
+          sidebar.boundingBox(),
+          app.evaluate((el) => getComputedStyle(el).gridTemplateColumns)
+        ]);
+        expect(sidebarBox, '#sidebar has no box').not.toBeNull();
+        const expectedWidth = parseFloat(gridColumns.split(' ')[0] ?? '');
+        expect(Number.isNaN(expectedWidth), 'could not read the grid column width').toBe(false);
+        expect(
+          Math.abs(sidebarBox!.width - expectedWidth),
+          `sidebar width ${sidebarBox!.width} vs grid column ${expectedWidth}`
+        ).toBeLessThanOrEqual(1);
 
-      // Collapse: the column drops to zero width and focus moves to expand.
-      await collapseBtn.click();
-      await expect(app, `${viewport.width}x${viewport.height}: collapsed class after collapse`).toHaveClass(
-        /\bsidebar-collapsed\b/
-      );
-      const collapsedBox = await sidebar.boundingBox();
-      expect(
-        collapsedBox === null || collapsedBox.width <= 1,
-        `${viewport.width}x${viewport.height}: sidebar did not collapse to zero width`
-      ).toBe(true);
-      await expect(expandBtn, `${viewport.width}x${viewport.height}: expand focused after collapse`).toBeFocused();
+        await expect(expandBtn, 'expand hidden on open').toBeHidden();
+        await expect(collapseBtn, 'collapse visible on open').toBeVisible();
 
-      // Reopen: the column returns and focus moves back to collapse.
-      await expandBtn.click();
-      await expect(app, `${viewport.width}x${viewport.height}: collapsed class cleared after reopen`).not.toHaveClass(
-        /\bsidebar-collapsed\b/
-      );
-      await expect(collapseBtn, `${viewport.width}x${viewport.height}: collapse focused after reopen`).toBeFocused();
+        // Collapse the column to zero width and move focus to expand.
+        await collapseBtn.click();
+        await expect(app, 'collapsed class after collapse').toHaveClass(/\bsidebar-collapsed\b/);
+        const collapsedBox = await sidebar.boundingBox();
+        expect(collapsedBox === null || collapsedBox.width <= 1, 'sidebar did not collapse to zero width').toBe(true);
+        await expect(expandBtn, 'expand focused after collapse').toBeFocused();
+
+        // Reopen the column and move focus back to collapse.
+        await expandBtn.click();
+        await expect(app, 'collapsed class cleared after reopen').not.toHaveClass(/\bsidebar-collapsed\b/);
+        await expect(collapseBtn, 'collapse focused after reopen').toBeFocused();
+      });
     }
 
     // Every hazard cluster's own bare boot opens the same way (N modes,
     // never four literals): one representative viewport, looped over
     // HAZARD_CLUSTER_KEYS rather than hard-coded cluster names.
-    await page.setViewportSize({ width: 1280, height: 720 });
     for (const cluster of HAZARD_CLUSTER_KEYS) {
-      const token = HAZARD_CLUSTERS[cluster].urlToken;
-      const query = token === null ? '' : `?cluster=${token}`;
-      await gotoApp(page, query);
-      await expect(app, `cluster "${cluster}" bare boot is collapsed`).not.toHaveClass(/\bsidebar-collapsed\b/);
-      await expect(sidebar, `cluster "${cluster}" sidebar is hidden`).toBeVisible();
+      test(`cluster ${cluster} boots open`, async ({ page }) => {
+        const token = HAZARD_CLUSTERS[cluster].urlToken;
+        const query = token === null ? '' : `?cluster=${token}`;
+        await page.setViewportSize({ width: 1280, height: 720 });
+        await gotoApp(page, query);
+        await expect(page.locator('#app')).not.toHaveClass(/\bsidebar-collapsed\b/);
+        await expect(page.locator('#sidebar')).toBeVisible();
+      });
     }
 
-    // The embed leg stays closed regardless of the flipped default.
-    await page.setViewportSize({ width: 1280, height: 720 });
-    await gotoApp(page, '?embed=true');
-    await expect(app).toHaveClass(/\bembed\b/);
-    const embedBox = await sidebar.boundingBox();
-    expect(embedBox === null || embedBox.width <= 1, 'embed sidebar did not stay collapsed').toBe(true);
-    await expect(expandBtn).toBeVisible();
+    test('embed boot keeps the sidebar closed', async ({ page }) => {
+      await page.setViewportSize({ width: 1280, height: 720 });
+      await gotoApp(page, '?embed=true');
+      await expect(page.locator('#app')).toHaveClass(/\bembed\b/);
+      const embedBox = await page.locator('#sidebar').boundingBox();
+      expect(embedBox === null || embedBox.width <= 1, 'embed sidebar did not stay collapsed').toBe(true);
+      await expect(page.locator('#sidebar-expand')).toBeVisible();
+    });
   });
 
   test('an embed boot keeps the zero-width sidebar out of the tab order', async ({ page }) => {

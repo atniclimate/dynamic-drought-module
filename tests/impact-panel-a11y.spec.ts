@@ -138,7 +138,7 @@ test.describe('impact panel accessibility', () => {
 
     const trigger = page.locator('#region-briefing-btn');
     await expect(trigger).toBeVisible();
-    await expect(trigger).toContainText('Washington');
+    await expect(trigger).toHaveAccessibleName(/^Impact brief: Washington\b/);
 
     // Open via the keyboard-reachable trigger (focus, then Enter).
     await trigger.focus();
@@ -308,7 +308,7 @@ test.describe('impact panel accessibility', () => {
     await expect(page.locator('#region-briefing-btn')).toBeHidden();
   });
 
-  test('after a minimap framing click elsewhere the briefing door says it opens the last selected place, or hides', async ({
+  test('after a minimap framing click the Impact Brief follows the new framing', async ({
     page
   }) => {
     // Start anchored to Washington in Brief, where the inline minimap is
@@ -317,29 +317,21 @@ test.describe('impact panel accessibility', () => {
     await gotoApp(page, '?region=washington_state&view=brief');
     const trigger = page.locator('#region-briefing-btn');
     await expect(trigger).toBeVisible();
-    await expect(trigger).toContainText('Washington');
+    await expect(trigger).toHaveAccessibleName(/^Impact brief: Washington\b/);
 
     // A framing camera takes the view away from Washington without any
     // region= choice (S2 camera exclusivity).
     await page.locator('.shell-minimap-map [data-framing="southeast-gulf"]').click();
     await page.waitForFunction(() => window.location.search.includes('framing=southeast-gulf'));
 
-    // The door never keeps naming a place the camera has left (D1 M4,
-    // found-025): it hides rather than keep reading "Impact briefing:
-    // Washington" under the Southeast & Gulf Coast camera.
-    await expect(trigger).toBeHidden();
+    await expect(trigger).toHaveAccessibleName(/^Impact brief: Southeast & Gulf Coast\b/);
   });
 
-  test('every NWS grid guidance disclosure starts closed in every HAZARD_CLUSTER_KEYS mode', async ({
-    page
-  }) => {
-    await page.clock.setFixedTime('2026-07-29T12:30:00+00:00');
-    // Registered once: page.route persists across the repeated gotoApp
-    // navigations in the loop below (DR-113: every mode is enumerated from
-    // HAZARD_CLUSTER_KEYS, never a literal four-item list).
-    await stubGridGuidance(page);
+  for (const key of HAZARD_CLUSTER_KEYS) {
+    test(`every NWS grid guidance disclosure starts closed in ${key} mode`, async ({ page }) => {
+      await page.clock.setFixedTime('2026-07-29T12:30:00+00:00');
+      await stubGridGuidance(page);
 
-    for (const key of HAZARD_CLUSTER_KEYS) {
       const token = HAZARD_CLUSTERS[key].urlToken;
       const clusterQuery = token ? `&cluster=${token}` : '';
       await gotoApp(page, `?select=state:WA${clusterQuery}`);
@@ -348,17 +340,10 @@ test.describe('impact panel accessibility', () => {
       await expect(panel).toBeVisible({ timeout: 15_000 });
       await showFullDetail(page);
       const series = panel.locator('.impact-horizons .point-heat-series');
-      await expect(series.first(), `${key}: grid guidance renders`).toBeVisible();
-      expect(
-        await series.count(),
-        `${key}: at least one NWS grid disclosure renders`
-      ).toBeGreaterThan(0);
-      await expect(
-        panel.locator('.impact-horizons .point-heat-series[open]'),
-        `${key}: no NWS grid disclosure starts open`
-      ).toHaveCount(0);
-    }
-  });
+      await expect(series.first()).toBeVisible();
+      await expect(panel.locator('.impact-horizons .point-heat-series[open]')).toHaveCount(0);
+    });
+  }
 
   test("a reader's open or closed briefing disclosure survives a briefing refresh", async ({
     page

@@ -104,7 +104,7 @@
 
 import { expect, test, type Page } from './offline-test';
 import { gotoApp, waitForLayerSettled } from './helpers';
-import { AIANNH_ROUTE, BIA_ROUTE, routeGeojson } from './tribal-fixtures';
+import { AIANNH_ROUTE, BIA_ROUTE, routeBoundary, routeGeojson } from './tribal-fixtures';
 
 const WWA_QUERY = '/eventdriven/rest/services/WWA/watch_warn_adv/MapServer/1/query';
 
@@ -144,6 +144,7 @@ function syntheticAlaskaAiannhBody(): unknown {
         properties: {
           NAME: 'Synthetic Remote Fixture Area',
           BASENAME: 'Synthetic Remote Fixture',
+          AIANNH: '9101',
           AIANNHCC: 'D1',
           AIANNHNS: '90000101',
           MTFCC: 'G2100',
@@ -360,6 +361,30 @@ test.describe('a briefing for an Alaska place with region=washington_state pinne
     await popup.locator('[data-ddm-impact-trigger]').click();
 
     await assertNoWashingtonForAlaska(page);
+  });
+
+  test('an AIANNH briefing reports when the complete boundary cannot be retrieved', async ({ page }) => {
+    await stubBaselineBriefingHosts(page);
+    await routeBoundary(page, AIANNH_ROUTE, (route) => {
+      const where = new URL(route.request().url()).searchParams.get('where');
+      const outlineLookup = where === "AIANNH='9101'";
+      return route.fulfill({
+        contentType: 'application/geo+json',
+        body: JSON.stringify(
+          outlineLookup ? { type: 'FeatureCollection', features: [] } : syntheticAlaskaAiannhBody()
+        )
+      });
+    });
+    await gotoApp(page, '?region=washington_state&framing=alaska-northwest&layers=aiannh');
+    await waitForLayerSettled(page, 'aiannh');
+
+    await clickMapCenterUntilPopup(page);
+    const popup = page.locator('.maplibregl-popup-content');
+    await popup.locator('[data-ddm-impact-trigger]').click();
+
+    await expect(page.locator('#impact-panel .impact-capability-unavailable')).toContainText(
+      'The impact briefing is unavailable because the complete boundary could not be retrieved.'
+    );
   });
 
   test('a BIA click over Alaska answers honestly, not with Washington (DR-090)', async ({ page }) => {

@@ -19,10 +19,15 @@ const CURRENT_FRAME = {
 };
 
 /** A populated current release anchors the rail; the prior archive is a successful empty read. */
-async function stubUsdmWeeks(page: Page): Promise<{ current: number; archive: string[] }> {
-  const requests = { current: 0, archive: [] as string[] };
+async function stubUsdmWeeks(page: Page): Promise<{ currentFrames: number; archive: string[] }> {
+  const requests = { currentFrames: 0, archive: [] as string[] };
   await page.route('**/USDM_current/**', (route) => {
-    requests.current++;
+    const request = route.request();
+    const params = new URL(request.url()).searchParams;
+    // The place reading shares this endpoint and queries by geometry.
+    if (request.method() === 'GET' && params.get('where') === '1=1' && params.get('outSR') === '4326') {
+      requests.currentFrames++;
+    }
     return route.fulfill({
       status: 200,
       contentType: 'application/geo+json',
@@ -86,7 +91,7 @@ test.describe('USDM historical empty weeks', () => {
     await gotoApp(page, `?region=washington_state&view=console&layers=usdm&week=${PRIOR_WEEK}`);
 
     await expectEmptyHistoricalWeek(page);
-    expect(requests.current).toBe(1);
+    expect(requests.currentFrames).toBe(1);
     expect(requests.archive.filter((where) => where === PRIOR_WHERE)).toHaveLength(1);
     expect(new URLSearchParams(await search(page)).get('region')).toBe('washington_state');
   });
@@ -104,7 +109,7 @@ test.describe('USDM historical empty weeks', () => {
     }
 
     // Neighbor prefetches may read other dates; the selected empty frame is fetched exactly once.
-    expect(requests.current).toBe(1);
+    expect(requests.currentFrames).toBe(1);
     expect(requests.archive.filter((where) => where === PRIOR_WHERE)).toHaveLength(1);
   });
 });

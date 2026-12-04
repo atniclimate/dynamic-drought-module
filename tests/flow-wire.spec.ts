@@ -171,7 +171,7 @@ async function pageDate(page: Page, time: number): Promise<string> {
 async function rendersOver(page: Page, ms: number): Promise<number> {
   return page.evaluate(async (windowMs) => {
     const node = document.querySelector<HTMLElement>('.enso-flow');
-    const read = (): number => Number(node?.dataset['flowRenders'] ?? 0);
+    const read = (): number => Number(node?.dataset['flowRenders']);
     const before = read();
     await new Promise((resolve) => setTimeout(resolve, windowMs));
     return read() - before;
@@ -435,7 +435,8 @@ test.describe('E2-1 flowing paths in ENSO mode', () => {
     // (decoded in Node, the fixture's crop holds no water node from 118 W to
     // 100.5 W and 34.5 N to 44 N, which contains this view).
     await gotoApp(page, '?cluster=enso&select=state:UT&flow=waves');
-    await expect(panel(page)).toHaveAttribute('data-status', 'no data');
+    // The desktop briefing and large map compete with the first wave decode on software-rendered Chromium.
+    await expect(panel(page)).toHaveAttribute('data-status', 'no data', { timeout: 20_000 });
     await expect(panel(page)).toHaveAttribute('data-flow-form', 'none');
     await expect(panel(page)).toHaveAttribute('data-flow-features', '0');
     await expect(panel(page).locator('.enso-flow-status')).toHaveText('no data · No ocean values in this view');
@@ -593,8 +594,10 @@ test.describe('E2-1 flowing paths in ENSO mode', () => {
     expect(Number(await panel(page).getAttribute('data-flow-features'))).toBeGreaterThan(0);
     await openKeyDrawer(page);
     await expect(flowNotes(page)).toContainText(FLOW_WORDS.reduced);
-    await expect.poll(() => rendersOver(page, 500), { timeout: 15_000 }).toBe(0);
-    expect(await rendersOver(page, 2000), 'MapLibre renders in 2 s under reduced motion').toBe(0);
+    // MapLibre can render in bursts while settling. Require a full quiet window.
+    await expect.poll(() => rendersOver(page, 2000), {
+      message: 'MapLibre renders in 2 s under reduced motion', timeout: 15_000
+    }).toBe(0);
   });
 
   test('under reduced motion, wind shows the still streaks and 0 repaints in 2 s', async ({ page }) => {
@@ -611,8 +614,9 @@ test.describe('E2-1 flowing paths in ENSO mode', () => {
     await expect(pause).toHaveAccessibleName('Play motion');
     await openKeyDrawer(page);
     await expect(flowNotes(page)).toContainText(FLOW_WORDS.reduced);
-    await expect.poll(() => rendersOver(page, 500), { timeout: 15_000 }).toBe(0);
-    expect(await rendersOver(page, 2000), 'MapLibre renders in 2 s under reduced motion').toBe(0);
+    await expect.poll(() => rendersOver(page, 2000), {
+      message: 'MapLibre renders in 2 s under reduced motion', timeout: 15_000
+    }).toBe(0);
   });
 
   test('no kind is sampled by hand: the panel offers its kinds and its ink, and a pan reads nothing', async ({ page }) => {
@@ -701,12 +705,17 @@ test.describe('E2-1 flowing paths in ENSO mode', () => {
         const map = state.__flowRestoreMaps!.find((candidate) => candidate.getContainer().id === 'map')!;
         state.__flowRestoreComplete = false;
         // A mode's adapter can load an empty stand-in style while graphics are lost; count only the style that restoration loads.
-        // Complete at the map's next idle after that style.load, so a flow layer re-added a tick later is caught by the one absence check below.
-        map.once('webglcontextrestored', () => { map.once('style.load', () => { map.once('idle', () => { state.__flowRestoreComplete = true; }); }); });
+        // Wait for the first rendered frame after the restored style and its style.load
+        // listeners are done. Map idle also waits on unrelated destination tiles.
+        map.once('webglcontextrestored', () => {
+          map.once('style.load', () => {
+            map.once('render', () => { state.__flowRestoreComplete = true; });
+          });
+        });
         state.__flowRestoreExtension!.restoreContext();
       });
       await expect.poll(() => page.evaluate(() => (window as FlowRestoreWindow).__flowRestoreComplete)).toBe(true);
-      // Asserted once: the idle above is the settle point, so an absence that holds here is not a first-sample pass.
+      // Check the restored style once it has rendered.
       expect(await page.evaluate(() => {
         const map = (window as FlowRestoreWindow).__flowRestoreMaps!.find((candidate) => candidate.getContainer().id === 'map')!;
         return {

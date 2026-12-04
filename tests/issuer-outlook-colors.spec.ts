@@ -172,7 +172,7 @@ function polygon(index: number, properties: Record<string, unknown>) {
 }
 
 test('D3 S7 SPC three rendered classes retain exact issuer map and key colors', async ({ page }) => {
-  await stubSpcFireOutlook(page, { 1: [5, 8, 10].map((dn, index) =>
+  await stubSpcFireOutlook(page, { 1: [5, '8', 10].map((dn, index) =>
     polygon(index, { dn, valid: '202610071200', expire: '209912312359' })) });
   await gotoApp(page, '?embed=true&region=washington_state&layers=spc-fire-weather');
   await expect(layerPill(page, 'spc-fire-weather')).toHaveText('live');
@@ -181,7 +181,7 @@ test('D3 S7 SPC three rendered classes retain exact issuer map and key colors', 
     const map = (window as unknown as OutlookWindow).__issuerOutlookMaps.find(m => m.getContainer().id === 'map');
     return [...new Set(map?.queryRenderedFeatures({ layers: ['spc-fire-weather-fill'] })
       .map(f => f.properties.dn) ?? [])].sort((a, b) => Number(a) - Number(b));
-  })).toEqual([5, 8, 10]);
+  })).toEqual([5, '8', 10]);
   const paints = await page.evaluate(() => {
     const map = (window as unknown as OutlookWindow).__issuerOutlookMaps.find(m => m.getContainer().id === 'map')!;
     return {
@@ -191,7 +191,7 @@ test('D3 S7 SPC three rendered classes retain exact issuer map and key colors', 
       lineOpacity: map.getPaintProperty('spc-fire-weather-outline', 'line-opacity')
     };
   });
-  const expected = ['match', ['get', 'dn'], 5, '#e69800', 8, '#FF0000', 10, '#E600A9', '#9ca3af'];
+  const expected = ['match', ['to-number', ['get', 'dn']], 5, '#e69800', 8, '#FF0000', 10, '#E600A9', '#9ca3af'];
   expect(paints.fill).toEqual(expected);
   expect(paints.outline).toEqual(expected);
   expect(paints.fillOpacity).toBe(0.3);

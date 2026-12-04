@@ -1,7 +1,7 @@
 import { continueLocalRoute } from './offline-test';
 import { expect, test, type Page } from './offline-test';
 
-import { gotoApp, waitForLayerSettled } from './helpers';
+import { gotoApp, selectRegion, waitForLayerSettled } from './helpers';
 
 /**
  * DDM-P14-T06: one session fetches and parses `public/data/us-states.geojson`
@@ -84,18 +84,27 @@ test.describe('DDM-P14-T06: shared static reads', () => {
     await page.locator('#impact-panel .impact-panel-close').click();
     await expect(page.locator('#impact-panel')).toBeHidden();
 
-    // The click door: a map click resolves through location-identity.ts
-    // (the rendered `states` fill first, the bundled-file fallback only if
-    // that misses) and, in Brief, opens the same briefing a second time
-    // directly, with no popup and no door to press (owner, 2026-11-13).
+    // Clear the Studio selection so the map click has to pick the State anew.
+    await selectRegion(page, 'washington_state');
+    await expect(page.locator('#app[data-place-selected]')).toHaveCount(0);
+
+    // Desktop Brief selects the State on the map and opens its briefing
+    // through the sidebar button.
     await waitForLayerSettled(page, 'states');
     const box = await page.locator('#map').boundingBox();
     if (!box) throw new Error('map container has no box');
     const panel = page.locator('#impact-panel');
+    const door = page.locator('#region-briefing-btn');
     await expect(async () => {
       await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-      await expect(panel).toBeVisible({ timeout: 1500 });
+      await expect(page.locator('#app[data-place-selected] #brief-place-name')).toHaveText('Washington', {
+        timeout: 1500
+      });
     }).toPass({ timeout: 20_000 });
+    await expect(panel).toBeHidden();
+    await expect(door).toHaveAccessibleName(/^Impact brief: Washington\b/);
+    await door.click();
+    await expect(panel).toBeVisible();
     await expect(page.locator('#impact-panel-title')).toHaveText('Washington');
     await expect(page.locator('.maplibregl-popup')).toHaveCount(0);
     await expect(page.locator('[data-ddm-impact-trigger]')).toHaveCount(0);
