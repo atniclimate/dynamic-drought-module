@@ -114,7 +114,8 @@ layers that answer it. Each kind answers a different question about conditions a
   USACE reservoir forebay elevations and Northwest River Forecast Center
   water-supply forecasts for the stations those networks serve.
 - **The impact briefing** answers what the data means for one place.
-  Click any boundary (state, ecoregion, Tribal, or reservation) and the
+  With the desktop sidebar open, select a State, ecoregion, or Tribal
+  boundary, then choose **Impact Brief** to open its briefing. The
   module composes it from land identity, current / near-term / long-range
   drought impact with wildfire and extreme heat foregrounded, the
   seasonal water-supply outlook, the El Nino / Southern Oscillation
