@@ -90,8 +90,13 @@ import {
 } from '../../util/arcgis-features';
 import type { ArealGeometry } from '../../util/arcgis-features';
 import { fetchJsonWithBudget, fetchSharedJsonWithBudget, US_STATES_SHARED_KEY } from '../../util/fetch';
+import { parseUsStates } from '../../util/geojson-checks';
 import { enterChoice, foldSearchText, matchesTokens, prefixFirst } from '../../util/search-fold';
-import { openImpactPanel } from '../impact-panel';
+import {
+  isCurrentBriefingIntent,
+  openImpactPanel,
+  reserveBriefingIntent
+} from '../impact-panel';
 import { framePlaceOnMap, releaseShownPlace, showPlaceOnMap } from './place-on-map';
 import { applyStudioInertScope } from './studio-inert';
 import '../../styles/studios.css';
@@ -367,7 +372,8 @@ async function fetchSharedUsStates(signal: AbortSignal): Promise<unknown> {
     URLS.usStatesLocal,
     null,
     signal,
-    PLACE_DATA_TIMEOUT_MS
+    PLACE_DATA_TIMEOUT_MS,
+    parseUsStates
   );
 }
 
@@ -438,13 +444,9 @@ function resolvedSelection(
 ): ResolvedPlaceSelection | null {
   const bbox = geometryBboxAcrossAntimeridian(geometry);
   if (!bbox) return null;
-  const rawContext = buildBoundaryContext(
-    kind,
-    properties,
-    geometry,
-    representativePoint(geometry, bbox),
-    title
-  );
+  const point = representativePoint(geometry, bbox);
+  if (!point) return null;
+  const rawContext = buildBoundaryContext(kind, properties, geometry, point, title);
   return {
     context: { ...rawContext, bbox, pointInsidePlace: true, placeGeometry: geometry },
     geometry,
@@ -512,20 +514,21 @@ async function resolveCensusSelection(
   abortIfNeeded(signal);
   const geometry = mergeArealGeometry(collection.features);
   if (!geometry) return null;
-  // shortcut: seeded for this session only; a restored display lights no Census area until it is chosen again.
-  seedTribeEmphasisTargets(entry, larIdsFrom(collection.features, 'AIANNHNS'), 'aiannh');
   const resolved = resolvedSelection(
     'aiannh',
     entry.label,
     collection.features[0]?.properties ?? null,
     geometry
   );
+  if (!resolved) return null;
+  // shortcut: seeded for this session only; a restored display lights no Census area until it is chosen again.
+  seedTribeEmphasisTargets(entry, larIdsFrom(collection.features, 'AIANNHNS'), 'aiannh');
   const names = [
     ...new Set(
       collection.features.flatMap((feature) => textProperty(feature.properties, 'NAME') ?? [])
     )
   ];
-  return resolved && names.length > 0
+  return names.length > 0
     ? { ...resolved, context: { ...resolved.context, areaLabel: `Census area: ${names.join('; ')}` } }
     : resolved;
 }
@@ -575,18 +578,20 @@ async function resolveTribeSelection(
   abortIfNeeded(signal);
   const geometry = mergeArealGeometry(collection.features);
   if (!geometry) return null;
+  const resolved = resolvedSelection(
+    'bia-reservation',
+    entry.label,
+    collection.features[0]?.properties ?? null,
+    geometry
+  );
+  if (!resolved) return null;
   // DDM-P2-T10 / DR-094: this ONE no-store AIAN-LAR request already carries
   // every LARID for this Nation's representations, so seed the emphasis
   // cache from it here. display-snapshot's tribe branch of
   // resolveEmphasisTargets then never opens its own second, LARID-only
   // request for this same selection.
   seedTribeEmphasisTargets(entry, larIdsFrom(collection.features));
-  return resolvedSelection(
-    'bia-reservation',
-    entry.label,
-    collection.features[0]?.properties ?? null,
-    geometry
-  );
+  return resolved;
 }
 
 async function resolveEcoregionSelection(
@@ -1023,24 +1028,27 @@ function placeStillCurrent(entry: PlaceCatalogEntry): boolean {
  * has not resolved yet (wave A finding 2). It chases `pending`, the studio's
  * own resolution, when there is one; if that was aborted by the unmount
  * cleanup, or there is none yet, it resolves INDEPENDENTLY (bounded by the
- * fetch budget). It opens only while the durable typed place still names the
- * entry (newest intent wins); a chase that ends with no briefing unlights the
- * place, since the exit's own unlight stood down for it, unless a newer
- * emphasis took over.
+ * fetch budget). The return claims its intent after the display restore.
+ * A newer briefing intent or typed place supersedes it. A failed current
+ * chase unlights the place unless a newer emphasis took over.
  */
 function chaseBriefingOnReturn(
   entry: PlaceCatalogEntry,
   pending: Promise<ResolvedPlaceSelection | null> | null
 ): () => void {
   return () => {
+    if (!placeStillCurrent(entry)) return;
+    const intent = reserveBriefingIntent();
+    const stillWanted = (): boolean => isCurrentBriefingIntent(intent) && placeStillCurrent(entry);
     const lit = getEmphasisTargets();
     const resolveIndependently = (): Promise<ResolvedPlaceSelection | null> =>
-      resolvePlaceSelection(entry, new AbortController().signal);
+      stillWanted()
+        ? resolvePlaceSelection(entry, new AbortController().signal)
+        : Promise.resolve(null);
     void (pending ? pending.catch(resolveIndependently) : resolveIndependently())
       .catch(() => null)
       .then((resolved) => {
-        // A newer typed place owns the light now.
-        if (!placeStillCurrent(entry)) return;
+        if (!stillWanted()) return;
         if (resolved) openReturnBriefing(entry, resolved);
         // A map click on a land area relights without changing the typed place.
         else if (getEmphasisTargets() === lit) clearStudioEmphasis();
@@ -1341,12 +1349,10 @@ function PlaceStudio() {
     // handleBack's await) still delivers the promised briefing. The action
     // chases the pending resolution; if the studio's own resolution was
     // aborted by the unmount cleanup, it re-resolves INDEPENDENTLY
-    // (bounded by the fetch budget) rather than pinning the studio's
-    // aborted chain, and it opens only while the durable typed place
-    // still matches (newest intent wins). Once resolution completes
-    // in-studio, the direct registration below replaces this one. The
-    // option's click registered an equivalent action already (FE-23); this
-    // one replaces it so the hand-off shares the studio's own request.
+    // (bounded by the fetch budget). It opens only while its briefing
+    // intent is current and the durable typed place still matches. This
+    // registration replaces the click's action (FE-23) to share the studio's
+    // request. The direct registration below takes over once it resolves.
     if (
       explicitSelectionKeyRef.current === selectionKey &&
       coverage.briefable.state === 'available'
@@ -1359,13 +1365,12 @@ function PlaceStudio() {
         if (masterAbort.signal.aborted) return;
         if (!resolved) {
           // DDM-P2-T10: a tribe selection deferred its emphasis to this
-          // resolution (the effect above); nothing resolved (no geometry, or
-          // a geometry-less Nation), so emphasize now to clear any prior
-          // subject's highlight rather than leaving it stale.
+          // resolution (the effect above). Clear any prior subject's highlight
+          // when this Nation's boundary cannot be used.
           // C3 housekeeping, S30R I6: newest intent wins, the abort flag
           // alone is checked only when the cleanup has already run.
           if (selectionEntry.kind === 'tribe' && selectionStillCurrent()) {
-            emphasizeTypedPlace(selection, selectionEntry);
+            emphasizeTypedPlace(null, null);
           }
           setNarrativeStatus('unavailable');
           setBoundary('empty');

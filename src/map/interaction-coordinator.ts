@@ -44,8 +44,18 @@ import type { PlaceSelection } from '../state/place-selection';
 import { onStudioRouteChange, studioOwnsScreen } from '../state/studio-route';
 import { getViewMode, onViewModeChange } from '../state/view-mode';
 import type { LocationIdentity } from '../state/location-identity';
-import { isCurrentBriefingIntent, nextBriefingIntent, openImpactPanel, openTechnicalInformation } from '../ui/impact-panel';
+import {
+  isCurrentBriefingIntent,
+  needsBriefingOutline,
+  nextBriefingIntent,
+  openClickedAreaBriefing,
+  openImpactPanel,
+  openTechnicalInformation,
+  reserveBriefingIntent
+} from '../ui/impact-panel';
 import { isSheetActive } from '../ui/mobile-sheet';
+import { frameSelectedPlace } from '../ui/place-frame';
+import { desktopPanelShowing, desktopShellEligible } from '../ui/desktop-shell';
 // Types only (zero bytes): the frame itself is loaded by the one dynamic
 // import below (S30D P1-FRAME), never statically, since this module sits in
 // the entry graph.
@@ -97,10 +107,9 @@ interface ResponseCommon {
   readonly popupOptions?: maplibregl.PopupOptions;
   /**
    * Place-bearing responses carry the briefing context; committing one
-   * sets the shared place selection, wires the briefing trigger inside
-   * the content, and clears the selection when the response closes
-   * (only if still current, so a rapid follow-up selection is never
-   * clobbered by a late close event).
+   * sets the shared place selection and wires the briefing trigger inside
+   * the content. The response clears a selection it owns on close only
+   * while it is still current. The desktop panel owns its selection separately.
    */
   readonly selection?: BoundarySelectionContext;
   /** Feature-state emphasis to light on commit (boundary layers). */
@@ -885,15 +894,17 @@ function commit(
     return;
   }
 
-  // In Brief, a place-bearing click opens that place's briefing at every
-  // width and no popup paints (owner, 2026-11-13: "clicking on a place
-  // should open the impact briefing drawer"): the phone's sheet at the half
-  // detent, as the shipped U2 route did, and the desktop drawer in place of
-  // the panel-foot card and its door. The Console is the instrument and
-  // keeps its popup; an embed keeps its popup unless its sheet is up.
-  // Non-place responses keep their popups everywhere. Decided before the
-  // selection writes below: nothing those writes notify changes the view
-  // mode, the sheet detent or the embed class, so it is the same decision.
+  // In Brief, a place-bearing click goes to that place's briefing and no
+  // popup paints (owner, 2026-11-13: "clicking on a place should open the
+  // impact briefing drawer"). On the desktop panel the click selects and
+  // frames the place and the panel's IMPACT BRIEF button opens the briefing
+  // (owner, 2026-12-03; see `finish`). The phone's sheet (at the half
+  // detent, as the shipped U2 route did), an embed whose sheet is up and a
+  // collapsed panel open it at once. The Console is the instrument and keeps
+  // its popup; an embed keeps its popup unless its sheet is up. Non-place
+  // responses keep their popups everywhere. Decided before the selection
+  // writes below: nothing those writes notify changes the view mode, the
+  // sheet detent or the embed class, so it is the same decision.
   const briefRoute = (): boolean =>
     !!response.selection &&
     getViewMode() === 'brief' &&
@@ -905,8 +916,8 @@ function commit(
     brief || response.model === undefined ? response.content : serializeFrame!(response.model);
 
   const finish = (content: string | HTMLElement | undefined): void => {
-    // Selection FIRST, so the outgoing response's close (which clears the
-    // selection only if still current) can never clobber the new subject.
+    // Set selection before dismissing the outgoing response, whose close clears the
+    // selection only if it still owns it.
     // A place-bearing commit OWNS the emphasis state: it lights what the
     // response supplies and clears a prior subject's emphasis when it
     // supplies none (an ecoregion response replacing a reservation must
@@ -917,18 +928,31 @@ function commit(
     // or condition click beside it never silently drops the subject.
     let selection: PlaceSelection | null = null;
     if (response.selection) {
+      nextBriefingIntent();
       selection = { label: response.selection.title, context: response.selection };
       setPlaceSelection(selection);
       emphasizePlaces(map, response.emphasis ?? []);
     }
 
+    const desktopPlace = !!response.selection && desktopPanelShowing();
     if (brief && response.selection) {
       dismissResponse();
+      // On the desktop panel selecting comes first (owner 2026-12-03): the
+      // click selects the place, frames it, and reveals IMPACT BRIEF and the
+      // readings in the panel; the button opens the briefing, so the map
+      // stays in sight and a pulsing button can be seen. Where that panel is
+      // not showing (the phone's sheet, a collapsed panel, a shell that has
+      // not mounted) there is no such button, and the briefing opens at once.
+      if (desktopPlace) {
+        frameSelectedPlace(map, response.selection);
+        return;
+      }
       openImpactPanel(response.selection);
       return;
     }
 
-    renderPopup(map, response, content!, selection, hits, primary, click);
+    renderPopup(map, response, content!, selection, desktopPlace, hits, primary, click);
+    if (desktopPlace && response.selection) frameSelectedPlace(map, response.selection);
   };
 
   if (response.model === undefined || brief || serializeFrame) {
@@ -936,18 +960,25 @@ function commit(
     return;
   }
   const record = { briefRoute };
+  const intent = response.selection ? reserveBriefingIntent() : null;
   pendingCommit = record;
+  const stillWanted = (): boolean => {
+    if (pendingCommit !== record) return false;
+    if (intent === null || isCurrentBriefingIntent(intent)) return true;
+    pendingCommit = null;
+    return false;
+  };
   // Escape during the wait retires the commit: nothing is on screen yet, so
   // no popup's own Escape handler exists. This one lives exactly as long as
   // the wait, however it ends, acts only while this commit is still the
   // waiting one, and swallows nothing.
   const onEscape = (e: KeyboardEvent): void => {
-    if (e.key === 'Escape' && pendingCommit === record && !escapeOwnedElsewhere(e)) dismissResponse();
+    if (e.key === 'Escape' && stillWanted() && !escapeOwnedElsewhere(e)) dismissResponse();
   };
   document.addEventListener('keydown', onEscape);
   loadFrame().finally(() => document.removeEventListener('keydown', onEscape)).then(
     () => {
-      if (pendingCommit !== record) return;
+      if (!stillWanted()) return;
       // After the wait no caller sees a throw: a model the frame refuses is
       // reported and dismissed like a failed load, never left as an
       // unhandled rejection. The catch covers the serialization only, before
@@ -964,7 +995,7 @@ function commit(
       finish(content);
     },
     (err: unknown) => {
-      if (pendingCommit === record) frameFailed(err);
+      if (stillWanted()) frameFailed(err);
     }
   );
 }
@@ -993,6 +1024,7 @@ function renderPopup(
   response: CoordinatedResponse,
   content: string | HTMLElement,
   selection: PlaceSelection | null,
+  desktopPlace: boolean,
   hits: readonly Hit[],
   primary: Hit,
   click: CoordinatorClick
@@ -1066,6 +1098,14 @@ function renderPopup(
   } else if (door && briefing) {
     door.addEventListener('click', () => {
       if ('context' in briefing) {
+        if (desktopShellEligible() && needsBriefingOutline(briefing)) {
+          void openClickedAreaBriefing(
+            briefing,
+            () => container.isConnected && desktopShellEligible() && getPlaceSelection() === briefing,
+            dismissResponse
+          );
+          return;
+        }
         openImpactPanel(briefing.context);
       } else {
         const intent = nextBriefingIntent();
@@ -1084,6 +1124,7 @@ function renderPopup(
   // may decline (collapsed sidebar, narrow viewport), in which case the
   // popup below renders exactly as before. Non-place responses never
   // route here; the map stays the instrument for those.
+  const ownedSelection = desktopPlace ? null : selection;
   if (sink && selection) {
     const presented = sink.present({
       element: container,
@@ -1092,7 +1133,7 @@ function renderPopup(
     });
     if (presented) {
       sinkPresented = true;
-      sinkSelection = selection;
+      sinkSelection = ownedSelection;
       document.addEventListener('keydown', onSinkEscape);
       return;
     }
@@ -1117,7 +1158,7 @@ function renderPopup(
   const closeKeyboard = bindPopupKeyboard(popup, map);
   popup.on('close', () => {
     closed(popup);
-    if (selection && getPlaceSelection() === selection) setPlaceSelection(null);
+    if (ownedSelection && getPlaceSelection() === ownedSelection) setPlaceSelection(null);
     closeKeyboard();
   });
   currentPopup = popup;

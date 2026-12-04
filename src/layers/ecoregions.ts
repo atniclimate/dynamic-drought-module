@@ -146,9 +146,8 @@ export function deactivate(map: maplibregl.Map): void {
  * and wire hover cursors. Only the visible level renders features, so
  * the active-level selector decides which ecoregion a click selects.
  * The clicked feature carries `US_L3NAME` and (at Level IV) `US_L4NAME`;
- * the resolved name becomes the response title and the briefing land
- * title, and the geometry yields the bounding box the briefing uses to
- * clip live queries.
+ * the resolved name becomes the response title and the briefing land title.
+ * The selected level identifies which whole boundary to request.
  */
 export function bindPopups(map: maplibregl.Map): void {
   registerClickTarget({
@@ -164,7 +163,10 @@ export function bindPopups(map: maplibregl.Map): void {
       const conditions = buildPlaceConditionsHtml(respondMap, click.point, feature);
       return {
         model: buildEcoregionPopupModel(name, conditions, parentL3 ? { level, parentL3 } : { level }),
-        selection: buildBoundaryContext('ecoregion', props, feature.geometry, click.lngLat, name)
+        selection: {
+          ...buildBoundaryContext('ecoregion', props, feature.geometry, click.lngLat, name),
+          ecoregionLevel: level
+        }
       };
     }
   });

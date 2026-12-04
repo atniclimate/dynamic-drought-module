@@ -15,7 +15,6 @@ import { applyDeepLink } from './state/deep-link';
 import { SIDEBAR_DESKTOP_QUERY, parseFire3dParam, parseSelectParam } from './state/url';
 import type { SelectParam } from './state/url';
 import {
-  getStudioRoute,
   onStudioRouteChange,
   studioOwnsScreen
 } from './state/studio-route';
@@ -48,6 +47,7 @@ import { initFire3DPhone } from './ui/fire3d-phone';
 import { initViewShell } from './ui/view-shell';
 import { initPlaceEmphasis } from './state/place-emphasis';
 import { initLocatedBoundary } from './state/located-boundary';
+import { nextBriefingIntent } from './ui/impact-panel';
 
 /**
  * Dynamic Drought Module (DDM) boot.
@@ -74,14 +74,13 @@ function prepareStudioAwareDeepLink(
   map: maplibregl.Map,
   initialSelect: SelectParam
 ): () => Promise<void> {
-  interface InFlightCommand {
+  interface SelectCommand {
     readonly select: SelectParam;
-    readonly routeGeneration: number;
+    readonly intent?: number;
   }
 
-  let heldSelect: SelectParam | null = initialSelect;
-  let inFlight: InFlightCommand | null = null;
-  let routeGeneration = 0;
+  let heldCommand: SelectCommand | null = { select: initialSelect };
+  let inFlight: (SelectCommand & { readonly intent: number }) | null = null;
   let started = false;
   let disposed = false;
   let unsubscribeRoute: (() => void) | null = null;
@@ -94,52 +93,46 @@ function prepareStudioAwareDeepLink(
     unsubscribeTypedPlace?.();
   };
 
-  const runHeld = (): void => {
-    if (!started || disposed || studioOwnsScreen() || !heldSelect) return;
-    const command: InFlightCommand = {
-      select: heldSelect,
-      routeGeneration
+  const runHeld = (): Promise<void> | undefined => {
+    if (!started || disposed || studioOwnsScreen() || !heldCommand) return;
+    // A studio round trip must not turn an older command into fresh intent.
+    const command = {
+      select: heldCommand.select,
+      intent: heldCommand.intent ?? nextBriefingIntent()
     };
-    heldSelect = null;
+    heldCommand = null;
     inFlight = command;
-    void applyDeepLink(
+    return applyDeepLink(
       map,
       command.select,
-      () =>
-        !studioOwnsScreen() &&
-        routeGeneration === command.routeGeneration
+      command.intent,
+      () => inFlight === command && !studioOwnsScreen()
     ).finally(() => {
       if (inFlight === command) inFlight = null;
-      if (heldSelect && !studioOwnsScreen()) {
-        runHeld();
-      } else if (!heldSelect && !inFlight) {
-        cleanup();
-      }
+      if (!heldCommand && !inFlight) cleanup();
     });
   };
 
-  unsubscribeRoute = onStudioRouteChange((route, source) => {
-    routeGeneration += 1;
+  unsubscribeRoute = onStudioRouteChange((_route, source) => {
     const interrupted = inFlight;
     if (interrupted) {
       inFlight = null;
-      if (route !== null && heldSelect === null) {
-        heldSelect = interrupted.select;
+      if (studioOwnsScreen() && heldCommand === null) {
+        heldCommand = interrupted;
       }
     }
 
-    if (source === 'popstate' && (heldSelect !== null || interrupted !== null)) {
+    if (source === 'popstate' && (heldCommand !== null || interrupted !== null)) {
       const navigationSelect = parseSelectParam();
-      if (navigationSelect) heldSelect = navigationSelect;
+      if (navigationSelect) heldCommand = { select: navigationSelect };
     }
 
-    runHeld();
+    void runHeld();
   });
 
   unsubscribeTypedPlace = onTypedPlaceChange((place) => {
-    if (!place || getStudioRoute() !== 'place') return;
-    routeGeneration += 1;
-    heldSelect = null;
+    if (!place) return;
+    heldCommand = null;
     inFlight = null;
     cleanup();
   });
@@ -147,11 +140,7 @@ function prepareStudioAwareDeepLink(
   return async () => {
     if (started) return;
     started = true;
-    if (!studioOwnsScreen()) {
-      cleanup();
-      return applyDeepLink(map, initialSelect);
-    }
-    runHeld();
+    return runHeld();
   };
 }
 
@@ -533,10 +522,7 @@ function wireMapDependentChrome(map: maplibregl.Map): void {
   // first evaluation. A studio route HOLDS its deep link until the one-step
   // return to the map; that is a later, user-driven activation, not part of
   // the boot, so the seam treats the held link as settled.
-  let deepLink: Promise<void> = Promise.resolve();
-  if (startStudioAwareDeepLink) deepLink = startStudioAwareDeepLink();
-  else deepLink = applyDeepLink(map, select);
-  armBootIdle(deepLink);
+  armBootIdle(startStudioAwareDeepLink?.() ?? Promise.resolve());
 }
 
 if (document.readyState === 'loading') {

@@ -53,7 +53,7 @@
  */
 
 import type * as preact from 'preact';
-import { useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 
 import { enterChoice, foldSearchText, matchesTokens, prefixFirst } from '../../util/search-fold';
 
@@ -76,6 +76,36 @@ export interface SearchProps {
   onSelect: (item: SearchItem) => void;
   /** Input placeholder + accessible label, e.g. "Search Tribes, states, cities, and layers". */
   placeholder: string;
+  /**
+   * Hands the box and the list to a host that shows the results somewhere
+   * other than under the box (the desktop shell's flyout, over the map).
+   * Called when the box first holds text; the handle is repositioned on every
+   * later render while it does and disposed when the box empties. A null
+   * answer, or no prop at all, keeps the list inline under the box (the phone
+   * sheet, the Layers studio). The host is asked on each render while the box
+   * holds text. This file stays a pure view: it measures nothing and knows
+   * nothing of the map or the shell.
+   */
+  attachResults?: (parts: SearchResultsParts) => SearchResultsHandle | null;
+}
+
+export interface SearchResultsParts {
+  readonly input: HTMLInputElement;
+  readonly listbox: HTMLElement;
+  /**
+   * The host closed the list itself (a press outside, Escape, another flyout,
+   * a change of view): ends this search. The box is cleared and the handle is
+   * dropped, so the list never stands inline with text in the box and the
+   * next keystroke asks the host afresh.
+   */
+  readonly close: () => void;
+}
+
+export interface SearchResultsHandle {
+  /** The rows changed: place the list again. */
+  reposition(): void;
+  /** The box emptied or the search unmounted: hand the list back. */
+  dispose(): void;
 }
 
 /** Per-group cap (corpus rule): a "keep typing" line stands in for a "show all". */
@@ -285,9 +315,8 @@ export function Search(props: SearchProps): preact.JSX.Element {
   const selectItem = (item: SearchItem): void => {
     props.onSelect(item);
     // Clearing the query is what closes the results (an empty query
-    // renders the guidance line, not a list); the caller navigates away,
-    // so the input keeps focus rather than being blurred (a mouse row
-    // press holds it, below).
+    // renders no list); the caller navigates away, so the input keeps
+    // focus rather than being blurred (a mouse row press holds it, below).
     setQuery('');
     setHighlightedKey(null);
   };
@@ -399,11 +428,66 @@ export function Search(props: SearchProps): preact.JSX.Element {
   const rowsByKind = (kind: SearchItem['kind']): FlatRow[] =>
     flatRows.filter((r) => r.kind === kind);
 
+  // The results' other home (see `attachResults`). The list node stays this
+  // component's own; the host only shows it elsewhere while the box has text.
+  const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const resultsHandle = useRef<SearchResultsHandle | null>(null);
+  const revealedRowId = useRef<string | null>(null);
+  // The host closed the list itself (`SearchResultsParts.close`): this search
+  // is over, so its handle is spent and the box is empty.
+  const endSearch = useRef<() => void>(() => undefined);
+  endSearch.current = () => {
+    resultsHandle.current = null;
+    revealedRowId.current = null;
+    setQuery('');
+    setHighlightedKey(null);
+  };
+  const attachResults = props.attachResults;
+  const activeRowId = activeRow?.id ?? null;
+  useLayoutEffect(() => {
+    if (!attachResults) return;
+    if (isEmptyQuery) {
+      resultsHandle.current?.dispose();
+      resultsHandle.current = null;
+      revealedRowId.current = null;
+      return;
+    }
+    const input = inputRef.current;
+    const listbox = listRef.current;
+    if (!input || !listbox) return;
+    if (resultsHandle.current === null) {
+      resultsHandle.current = attachResults({
+        input,
+        listbox,
+        close: () => endSearch.current()
+      });
+    } else {
+      resultsHandle.current.reposition();
+    }
+    // A keyboard highlight that moved out of sight in a long list is brought
+    // back into it; a highlight that did not move leaves the scroll alone.
+    if (resultsHandle.current !== null && activeRowId !== revealedRowId.current) {
+      revealedRowId.current = activeRowId;
+      if (activeRowId !== null) {
+        document.getElementById(activeRowId)?.scrollIntoView({ block: 'nearest' });
+      }
+    }
+  });
+  useEffect(
+    () => () => {
+      resultsHandle.current?.dispose();
+      resultsHandle.current = null;
+    },
+    []
+  );
+
   return (
     <div class="ddm-search">
       <input
         class="ddm-search-input"
         data-ddm-search=""
+        ref={inputRef}
         type="text"
         role="combobox"
         aria-expanded={!isEmptyQuery}
@@ -427,12 +511,13 @@ export function Search(props: SearchProps): preact.JSX.Element {
           The honest zero-match line below (inside the results) stays. */}
       {/* Focusable by a press only (never by Tab): a touch press on a row then
           moves focus here, inside the search, rather than to the page body, so
-          a host that folds the list away when focus leaves the search (the
-          desktop Brief band) keeps it under the finger until the click. */}
+          a host that closes the list when focus leaves the search (the
+          desktop shell's flyout) keeps it under the finger until the click. */}
       <div
         class="ddm-search-results"
         role="listbox"
         id={`${uid}-listbox`}
+        ref={listRef}
         tabIndex={-1}
       >
         {!isEmptyQuery && loading ? <p class="ddm-search-loading">Loading search results...</p> : null}

@@ -72,9 +72,9 @@ test.describe('U3i region demotion (D-0.7.0-009)', () => {
     await expect(regionSelect(page)).toBeVisible();
     await expect(regionButton(page, DEFAULT_REGION)).toHaveCount(1);
     await expect(
-      page.locator('.shell-minimap-popover-wrap + #shell-region-host')
+      page.locator('.shell-minimap-popover-wrap + #shell-refine-host')
     ).toHaveCount(1);
-    await expect(page.locator('#shell-region-host + #shell-refine-host')).toHaveCount(1);
+    await expect(page.locator('#shell-refine-host + #shell-region-host')).toHaveCount(1);
 
     // The existing Brief search remains available immediately after the jump.
     await expect(page.locator('#brief-search [data-ddm-search]')).toBeVisible();

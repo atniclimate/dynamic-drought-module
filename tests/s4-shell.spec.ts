@@ -86,9 +86,9 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 958, height: 935
     await gotoApp(page);
     const minimap = viewport.height < 700 ? '.shell-minimap-popover-wrap' : '.shell-minimap-map';
     const selectors = ['#shell-panel', '.shell-view', '.shell-when', minimap,
-      '#shell-region-host', '#brief-search', '#map-studio-seat'];
-    const readings: Array<{ phase: string; bounds: Array<{ selector: string; x: number; y: number; width: number; height: number }> }> = [];
-    const sample = async (phase: string): Promise<void> => {
+      '#shell-region-host', '#brief-search', '#region-select', '#panel-region .place-rule', '#map-studio-seat'];
+    const readings: Array<{ phase: string; selected: boolean; bounds: Array<{ selector: string; x: number; y: number; width: number; height: number }> }> = [];
+    const sample = async (phase: string, selected = false): Promise<void> => {
       // Read consecutive painted frames, including the held loading state,
       // rather than treating a settled final rectangle as proof of stability.
       for (let frame = 0; frame < 3; frame += 1) {
@@ -101,10 +101,12 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 958, height: 935
             return { selector, x, y, width, height };
           });
         }, selectors);
-        readings.push({ phase: `${phase}, frame ${frame + 1}`, bounds });
+        readings.push({ phase: `${phase}, frame ${frame + 1}`, selected, bounds });
       }
     };
     try {
+      const briefButton = page.locator('#region-briefing-btn');
+      await expect(briefButton).toBeHidden();
       await sample('Drought settled');
       for (const [key, source] of [['wildfire', 'nifc-fires'], ['heat', 'heatrisk'], ['enso', 'sst-anomaly']] as const) {
         const button = page.locator(`.shell-cluster-btn[data-cluster="${key}"]`);
@@ -146,15 +148,23 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 958, height: 935
       // Back at the column's top, the selected-place context must not have
       // moved any upper control.
       await page.evaluate(() => { document.querySelector('.sidebar-scroll')!.scrollTop = 0; });
-      await sample('Drought with Oregon selected');
+      await sample('Drought with Oregon selected', true);
+      await expect(briefButton).toBeVisible();
+      const divider = await page.locator('#panel-region .place-rule').boundingBox();
+      const briefing = await briefButton.boundingBox();
+      expect(briefing!.y).toBeGreaterThanOrEqual(divider!.y + divider!.height);
     } finally {
       for (const gate of gates.values()) gate.release();
     }
 
     const baseline = readings[0]!.bounds;
-    const shifts = readings.flatMap(({ phase, bounds }) => bounds.flatMap((box, index) => {
+    const shifts = readings.flatMap(({ phase, selected, bounds }) => bounds.flatMap((box, index) => {
       const before = baseline[index]!;
-      return (['x', 'y', 'width', 'height'] as const).flatMap((dimension) =>
+      // Selected-place readings and IMPACT BRIEF grow these containers below the divider.
+      const dimensions = selected && ['#shell-panel', '#shell-region-host'].includes(box.selector)
+        ? ['x', 'y', 'width'] as const
+        : ['x', 'y', 'width', 'height'] as const;
+      return dimensions.flatMap((dimension) =>
         Math.abs(box[dimension] - before[dimension]) > 1
           ? [{ phase, selector: box.selector, dimension, before: before[dimension], after: box[dimension] }]
           : []);
@@ -172,6 +182,7 @@ test.describe('S4a desktop shell boot', () => {
     await expect(buttons).toHaveCount(4);
     for (const [i, title] of CLUSTER_TITLES.entries()) {
       await expect(buttons.nth(i)).toHaveText(title);
+      await expect(buttons.nth(i)).toHaveCSS('text-transform', 'uppercase');
     }
     await expect(
       page.locator('.shell-cluster-btn[data-cluster="drought"]')
@@ -220,20 +231,23 @@ test.describe('S4a desktop shell boot', () => {
     expect(await search(page)).not.toContain('layers=');
   });
 
-  test('the briefing region label follows the selected hazard without a visible heading', async ({ page }) => {
-    await gotoApp(page);
-    await expect(page.locator('#brief-head-title')).toHaveCount(0);
-    await expect(page.locator('#brief-head')).toHaveAttribute('aria-label', 'Drought briefing');
+  for (const [key, label] of [
+    ['wildfire', 'Wildfire briefing'],
+    ['heat', 'Extreme Heat briefing'],
+    ['enso', 'ENSO briefing']
+  ] as const) {
+    test(`the briefing region label follows the selected hazard without a visible heading (${key})`, async ({ page }) => {
+      await gotoApp(page);
+      const head = page.locator('#shell-refine-host > #brief-head');
+      await expect(head).toBeVisible();
+      await expect(head).toHaveAttribute('aria-label', 'Drought briefing');
+      await expect(head.getByRole('heading')).toHaveCount(0);
 
-    for (const [key, heading] of [
-      ['wildfire', 'Wildfire briefing'],
-      ['heat', 'Extreme Heat briefing'],
-      ['enso', 'ENSO briefing']
-      ] as const) {
       await page.locator(`.shell-cluster-btn[data-cluster="${key}"]`).click();
-      await expect(page.locator('#brief-head')).toHaveAttribute('aria-label', heading);
-    }
-  });
+      await expect(head).toHaveAttribute('aria-label', label);
+      await expect(head.getByRole('heading')).toHaveCount(0);
+    });
+  }
 
   test('DR-190: switching to Heat returns to Current while Long Range stays disabled with its reason', async ({
     page
@@ -310,7 +324,7 @@ test.describe('S4a desktop shell boot', () => {
     await expect(page.locator('.view-switch [data-view="console"]')).toBeVisible();
   });
 
-  test('desktop Brief seats the same controls in the ruled shell order and restores them for console and collapse', async ({
+  test('desktop shell seats the controls across Brief, Console and sidebar collapse', async ({
     page
   }) => {
     await gotoApp(page);
@@ -324,8 +338,8 @@ test.describe('S4a desktop shell boot', () => {
         '.shell-when',
         '.shell-minimap-map',
         '.shell-minimap-popover-wrap',
-        '#shell-region-host',
-        '#shell-refine-host'
+        '#shell-refine-host',
+        '#shell-region-host'
       ].map(indexOf);
     });
     expect(shellOrder).toEqual([...shellOrder].sort((a, b) => a - b));
@@ -362,15 +376,22 @@ test.describe('S4a desktop shell boot', () => {
     await page.locator('.view-switch [data-view="console"]').click();
     await expect(page.locator('#conditions-strip-home + #conditions-strip')).toHaveCount(1);
     await expect(page.locator('#legend-panel')).toBeVisible();
-    await expect(page.locator('#panel-region-home + #panel-region')).toHaveCount(1);
+    await expect(page.locator('#shell-refine-host > #catalog-search')).toHaveCount(1);
+    await expect(page.locator('#shell-region-host > #panel-region')).toHaveCount(1);
+    await expect(page.locator('#panel-region')).toHaveCount(1);
+    await expect(page.locator('#region-select')).toHaveValue('region:central_oregon');
     await expect(page.locator('#brief-head-home + #brief-head')).toHaveCount(1);
     await expect(page.locator('.map-overlay-controls > #share-btn')).toHaveCount(1);
 
     await page.locator('.view-switch [data-view="brief"]').click();
+    await expect(page.locator('#catalog-search-home + #catalog-search')).toHaveCount(1);
+    await expect(page.locator('#shell-refine-host > #brief-head')).toHaveCount(1);
     await page.locator('#sidebar-collapse').click();
     // The map seat stays while the sidebar is collapsed; the column seats return home.
     await expect(page.locator('#conditions-strip-dock > #conditions-strip')).toHaveCount(1);
     await expect(page.locator('#panel-region-home + #panel-region')).toHaveCount(1);
+    await expect(page.locator('#panel-region')).toHaveCount(1);
+    await expect(page.locator('#region-select')).toHaveValue('region:central_oregon');
     await expect(page.locator('.map-overlay-controls > #share-btn')).toHaveCount(1);
     await expect(page.locator('#brief-head-home + #brief-head')).toHaveCount(1);
   });

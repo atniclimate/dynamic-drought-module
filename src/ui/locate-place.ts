@@ -83,8 +83,9 @@ import { registry } from '../state/registry';
 import { geometryBboxAcrossAntimeridian } from '../util/antimeridian';
 import { bboxToContinuousBounds } from '../util/bbox';
 import { fetchSharedJsonWithBudget, sleepUnlessAborted, US_STATES_SHARED_KEY } from '../util/fetch';
+import { parseUsStates } from '../util/geojson-checks';
 import { prefersReducedMotion } from '../util/motion';
-import { isCurrentBriefingIntent, nextBriefingIntent, openImpactPanel } from './impact-panel';
+import { openImpactPanel } from './impact-panel';
 import { getSheetDetent, isSheetActive } from './mobile-sheet';
 
 /** Budget for the bundled outlines (same-origin; normally already in hand). */
@@ -146,13 +147,14 @@ export function clearOfCard(base: maplibregl.PaddingOptions): maplibregl.Padding
 /** Resolve the state locally. `null` when the bundled outlines could not be read. */
 export async function resolveStates(fix: LocateFix, signal: AbortSignal): Promise<StateFinding | null> {
   try {
-    const collection = (await fetchSharedJsonWithBudget(
+    const collection = await fetchSharedJsonWithBudget(
       US_STATES_SHARED_KEY,
       BOOT_URLS.usStatesLocal,
       null,
       signal,
-      STATES_BUDGET_MS
-    )) as FeatureCollection;
+      STATES_BUDGET_MS,
+      parseUsStates
+    );
     return findStates(collection, fix);
   } catch (err) {
     if (!signal.aborted) console.warn('[locate] the bundled state outlines could not be read.', err);
@@ -350,12 +352,19 @@ export async function tribalPlaceWords(hit: TribalHit, biaLandArea: string | nul
 }
 
 /** Open a state's briefing, framing the state. The point it reads at is the state's own. */
-export function openStateBriefingFor(map: maplibregl.Map, state: StateRef, stillWanted: () => boolean): Promise<void> {
-  const intent = nextBriefingIntent();
+export function openStateBriefingFor(
+  map: maplibregl.Map,
+  state: StateRef,
+  stillWanted: () => boolean,
+  beforeFrame: () => void
+): Promise<number | undefined> {
   return openStateBriefing(map, state.code, {
     fit: true,
-    guard: () => isCurrentBriefingIntent(intent) && stillWanted(),
-    padding: clearOfCard
+    guard: stillWanted,
+    padding: (base) => {
+      beforeFrame();
+      return clearOfCard(base);
+    }
   });
 }
 
@@ -368,9 +377,9 @@ export async function openTribalBriefingFor(
   map: maplibregl.Map,
   hit: TribalHit,
   words: TribalPlaceWords,
-  stillWanted: () => boolean
+  stillWanted: () => boolean,
+  beforeFrame: () => void
 ): Promise<boolean> {
-  const intent = nextBriefingIntent();
   const geometry = hit.feature.geometry;
   const bbox = geometryBboxAcrossAntimeridian(geometry);
   // Without a box there is no point of the area's own to read at, and the
@@ -380,12 +389,14 @@ export async function openTribalBriefingFor(
     import('../impact/context'),
     import('../util/point-in-polygon')
   ]);
-  if (!isCurrentBriefingIntent(intent) || !stillWanted()) return false;
+  if (!stillWanted()) return false;
+  const point = representativePoint(geometry, bbox);
+  if (!point) return false;
   const raw = buildBoundaryContext(
     hit.source,
     hit.feature.properties ?? null,
     geometry,
-    representativePoint(geometry, bbox),
+    point,
     words.title
   );
   const context: BoundarySelectionContext = {
@@ -396,7 +407,9 @@ export async function openTribalBriefingFor(
     ...(words.areaLabel ? { areaLabel: words.areaLabel } : {})
   };
   // The briefing answers in the sheet at half: frame for it, as the state path does.
+  beforeFrame();
   map.fitBounds(bboxToContinuousBounds(bbox), { padding: clearOfCard(briefingCameraPadding(true)) });
+  if (!stillWanted()) return false;
   // Selection first, then the highlight for this subject (the order the search keeps).
   setPlaceSelection({ label: context.title, context });
   openImpactPanel(context);

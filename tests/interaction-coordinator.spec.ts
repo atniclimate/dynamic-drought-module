@@ -392,12 +392,8 @@ test.describe('InteractionCoordinator: one click, one response', () => {
     await waitForLayerSettled(page, 'bia-reservations');
     await waitForLayerSettled(page, 'states');
 
-    // Select Washington through the shared search: the pick opens its
-    // briefing (owner 2026-11-13) and sets a selection with no popup and no
-    // feature-state emphasis; the promotion must ride the place-selection
-    // label, not the emphasis store. The briefing covers the map as a studio
-    // does, and its "Back to map" keeps the place selected and lit (owner,
-    // 2026-11-13), so the probe below runs on the map after that Back.
+    // Search sets a place selection without an identify popup. The promotion
+    // below must come from that selection.
     await page.locator('#catalog-search [data-ddm-search]').fill('washington');
     await page
       .locator('[data-search-group="place"] [data-search-kind="place"]', {
@@ -406,10 +402,7 @@ test.describe('InteractionCoordinator: one click, one response', () => {
       .first()
       .click();
     await expect(page.locator('#app')).toHaveAttribute('data-place-selected', '');
-    await expect(page.locator('#impact-panel.open')).toBeVisible();
-    await page.locator('#impact-panel .impact-panel-close').click();
     await expect(page.locator('#impact-panel')).toBeHidden();
-    await expect(page.locator('#app')).toHaveAttribute('data-place-selected', '');
 
     // The search flew the camera to Washington; the flyTo briefly widens
     // the view before settling, so the click must wait until the camera has
@@ -507,9 +500,9 @@ test.describe('the Conditions block never claims an absence it did not read', ()
     // switched-on-but-unread precondition this case protects.
     await page.route((url) => url.pathname.endsWith(WWA_QUERY), (route) => route.abort());
     await stubHeatRiskCatalog(page);
-    await gotoApp(page, '?region=washington_state&view=console&cluster=heat');
-    await waitForLayerSettled(page, 'aiannh');
-    await waitForLayerSettled(page, 'bia-reservations');
+    // Use the Heat mode's bundled state boundary to isolate the unread-alert
+    // assertion from the live Tribal boundary layers' viewport loading.
+    await gotoApp(page, '?region=washington_state&view=console&cluster=heat', { boundaries: 'empty' });
     await waitForLayerSettled(page, 'nws-alerts');
     await expect(layerCheckbox(page, 'nws-alerts')).toBeChecked();
     await expect(layerPill(page, 'nws-alerts')).toHaveClass(/\berror\b/);
@@ -521,7 +514,7 @@ test.describe('the Conditions block never claims an absence it did not read', ()
     const params = new URLSearchParams(await search(page));
     expect(params.get('cluster')).toBe('heat');
     expect(params.has('layers')).toBe(false);
-    await clickCenterUntilPrimary(page, 'Synthetic Reservation Fixture');
+    await clickCenterUntilPrimary(page, 'Washington');
 
     const conditions = page.locator('.maplibregl-popup-content [data-popup-slot="value"]');
     await expect(conditions).toBeVisible();

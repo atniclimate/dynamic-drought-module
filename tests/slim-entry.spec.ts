@@ -22,7 +22,7 @@ test.describe('lazy impact briefing cluster', () => {
     await showFullDetail(page);
     await expect(
       panel.locator('.impact-claim-derived', {
-        hasText: 'Relative Oceanic Nino Index'
+        hasText: 'Relative Oceanic Niño Index'
       }).first()
     ).toBeVisible({ timeout: 25_000 });
 

@@ -60,8 +60,12 @@ const STUBS = {
   ].join('\n'),
   impactPanel: [
     'export function openImpactPanel(context) { globalThis.__ddmPanelOpens.push(context); }',
-    'export function nextBriefingIntent() { return 1; }',
-    'export function isCurrentBriefingIntent(intent) { return intent === 1; }',
+    'export function needsBriefingOutline() { return false; }',
+    'export function openClickedAreaBriefing() { throw new Error("stub openClickedAreaBriefing"); }',
+    'let briefingIntent = 0;',
+    'export function reserveBriefingIntent() { return ++briefingIntent; }',
+    'export const nextBriefingIntent = reserveBriefingIntent;',
+    'export function isCurrentBriefingIntent(intent) { return intent === briefingIntent; }',
     'export function openTechnicalInformation(opener) { globalThis.__ddmTechnicalOpens.push(opener); }'
   ].join('\n'),
   // The region briefing's opener (the door on a popup that is not about a place): recorded, never fetched.
@@ -87,6 +91,8 @@ registerHooks({
     if (fromTs && /\/state\/deep-link$/.test(specifier)) return { url: stubUrl(STUBS.deepLink), shortCircuit: true };
     if (fromTs && /\/state\/location-identity$/.test(specifier)) return { url: stubUrl(STUBS.locationIdentity), shortCircuit: true };
     if (fromTs && /\/ui\/mobile-sheet$/.test(specifier)) return { url: stubUrl(STUBS.mobileSheet), shortCircuit: true };
+    if (fromTs && /\/ui\/place-frame$/.test(specifier)) return { url: stubUrl('export function frameSelectedPlace(_map, context) { globalThis.__ddmFrames?.push(context); }'), shortCircuit: true };
+    if (fromTs && /\/ui\/desktop-shell$/.test(specifier)) return { url: stubUrl('export const desktopPanelShowing = () => globalThis.__ddmDesktopPanel === true; export const desktopShellEligible = desktopPanelShowing;'), shortCircuit: true };
     if (fromTs && /\/state\/studio-route$/.test(specifier)) return { url: stubUrl(STUBS.studioRoute), shortCircuit: true };
     if (fromTs && /\/state\/cluster-service$/.test(specifier)) return { url: stubUrl(STUBS.clusterService), shortCircuit: true };
     if (specifier.startsWith('.') && !/\.[a-z]+$/i.test(specifier) && fromTs) {
@@ -249,6 +255,7 @@ function press(key) {
 }
 
 const coordinator = await import('../src/map/interaction-coordinator.ts');
+const { isCurrentBriefingIntent, nextBriefingIntent } = await import(stubUrl(STUBS.impactPanel));
 const FRAME_URL = new URL('../src/ui/popup-frame.ts', import.meta.url).href;
 const { serializePopupFrame } = await import(FRAME_URL);
 const { getPlaceSelection, setPlaceSelection } = await import('../src/state/place-selection.ts');
@@ -927,6 +934,32 @@ test('a cold commit writes nothing until the frame resolves, then paints once wi
 
 const STALE = { model: MODEL, selection: context('Stale'), emphasis: [{ source: 'stale', id: 1 }] };
 
+test('a cold Console place click supersedes an older pick and yields to a newer one', async () => {
+  globalThis.__ddmDesktopPanel = true;
+  globalThis.__ddmFrames = [];
+  try {
+    const { click } = harness({ place: [STALE] });
+    const olderIntent = nextBriefingIntent();
+    click();
+    assert.equal(isCurrentBriefingIntent(olderIntent), false, 'the click supersedes the older pick immediately');
+    assert.equal(getPlaceSelection(), null, 'the click waits for its frame before selecting');
+
+    const newerIntent = nextBriefingIntent();
+    const newer = { label: 'Newer State', context: context('Newer State') };
+    setPlaceSelection(newer);
+    await settle();
+
+    assert.equal(isCurrentBriefingIntent(newerIntent), true);
+    assert.equal(getPlaceSelection(), newer);
+    assert.deepEqual(getEmphasisTargets(), []);
+    assert.deepEqual(globalThis.__ddmFrames, []);
+    assert.deepEqual(rendered, []);
+  } finally {
+    delete globalThis.__ddmDesktopPanel;
+    delete globalThis.__ddmFrames;
+  }
+});
+
 for (const [name, supersede, expectRendered] of [
   ['a dismissal', () => coordinator.dismissResponse(), []],
   ['a studio route change', () => globalThis.__ddmStudioListeners.forEach((fn) => fn('place')), []],
@@ -1016,17 +1049,20 @@ test('the mobile Brief sheet route needs no frame: a cold place-bearing model an
   }
 });
 
-test('in Brief on a desktop a place-bearing click opens its briefing at once; an embed and the Console keep the popup', async () => {
+test('desktop place clicks select and frame, with an instrument popup in Console', async () => {
   const getElementById = globalThis.document.getElementById;
   try {
     setViewMode('brief');
+    globalThis.__ddmDesktopPanel = true;
+    globalThis.__ddmFrames = [];
     const desk = context('Desk');
     harness({ place: [{ model: MODEL, selection: desk, emphasis: [] }] }).click();
-    assert.deepEqual(globalThis.__ddmPanelOpens, [desk], 'no sheet, and still the briefing');
+    assert.deepEqual(globalThis.__ddmPanelOpens, [], 'the place waits for an explicit briefing request');
     assert.deepEqual(rendered, [], 'no popup markup was rendered');
     assert.equal(getPlaceSelection()?.context, desk);
+    assert.deepEqual(globalThis.__ddmFrames, [desk]);
 
-    globalThis.__ddmPanelOpens.length = 0;
+    globalThis.__ddmDesktopPanel = false;
     globalThis.document.getElementById = (id) =>
       id === 'app' ? { classList: { contains: (c) => c === 'embed' } } : getElementById(id);
     harness({ place: [{ model: MODEL, selection: context('Embedded'), emphasis: [] }] }).click();
@@ -1036,11 +1072,18 @@ test('in Brief on a desktop a place-bearing click opens its briefing at once; an
 
     globalThis.document.getElementById = getElementById;
     setViewMode('console');
-    harness({ place: [{ model: MODEL, selection: context('Console'), emphasis: [] }] }).click();
+    globalThis.__ddmDesktopPanel = true;
+    const consolePlace = context('Console');
+    harness({ place: [{ model: MODEL, selection: consolePlace, emphasis: [] }] }).click();
     await settle();
     assert.deepEqual(globalThis.__ddmPanelOpens, [], 'the Console keeps its popup');
     assert.equal(rendered.length, 1, 'each harness starts its own record');
+    assert.deepEqual(globalThis.__ddmFrames, [desk, consolePlace]);
+    globalThis.__ddmPopups.at(-1).remove();
+    assert.equal(getPlaceSelection()?.context, consolePlace, 'closing the instrument popup preserves the desktop place');
   } finally {
+    delete globalThis.__ddmDesktopPanel;
+    delete globalThis.__ddmFrames;
     globalThis.document.getElementById = getElementById;
     setViewMode('console');
   }

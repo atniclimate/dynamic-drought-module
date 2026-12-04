@@ -32,16 +32,17 @@ import { studioOwnsScreen } from '../state/studio-route';
 import { createChunkLoader } from '../util/chunk-retry';
 import { askAgainForStylesheets } from '../util/chunk-stylesheets';
 import { seatEdgeControl } from './edge-column';
+import { nextBriefingIntent, readBriefingIntent } from './impact-panel';
 import { showToast } from './overlay';
 
 /** What the lazy half answers to. */
 export interface LocateApi {
   /** The button was pressed: start, cancel or clear, by state. */
-  press(): void;
+  press(intent?: number): void;
   /** First launch: show the offer card. */
   offer(): void;
   /** A later launch with the preference on and the permission already granted. */
-  locateOnLaunch(): void;
+  locateOnLaunch(intent: number): void;
 }
 
 /**
@@ -86,8 +87,12 @@ export function initLocateControl(map: maplibregl.Map, deepLinkBoot: boolean): v
   seatEdgeControl(button, { group: 'view', order: 20, word: 'Locate' });
 
   let runtime: Promise<LocateApi> | null = null;
+  let api: LocateApi | null = null;
   const load = (): Promise<LocateApi> => {
-    runtime ??= loadRuntime().then((module) => module.createLocate(map, button, status));
+    runtime ??= loadRuntime().then((module) => {
+      api = module.createLocate(map, button, status);
+      return api;
+    });
     // A chunk that failed to load is asked for again by the next press.
     runtime.catch(() => {
       runtime = null;
@@ -96,14 +101,20 @@ export function initLocateControl(map: maplibregl.Map, deepLinkBoot: boolean): v
   };
 
   button.addEventListener('click', () => {
+    if (api) {
+      api.press();
+      return;
+    }
+    const intent = nextBriefingIntent();
     void load().then(
-      (api) => api.press(),
+      (loaded) => loaded.press(intent),
       () => showToast('Locate could not load. Check your connection and try again.')
     );
   });
 
   // The launch check runs once the boot has settled, and only where the
   // button is on screen: the offer points at it.
+  const launchIntent = readBriefingIntent();
   void window.__ddm?.ready.then(() => {
     if (deepLinkBoot || studioOwnsScreen() || !button.closest('#edge-column')) return;
     const preference = readLaunchPreference();
@@ -112,7 +123,7 @@ export function initLocateControl(map: maplibregl.Map, deepLinkBoot: boolean): v
     } else if (preference === 'yes') {
       void navigator.permissions?.query({ name: 'geolocation' }).then(
         (permission) => {
-          if (permission.state === 'granted') void load().then((api) => api.locateOnLaunch(), () => undefined);
+          if (permission.state === 'granted') void load().then((loaded) => loaded.locateOnLaunch(launchIntent), () => undefined);
         },
         () => undefined
       );

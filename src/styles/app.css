@@ -111,6 +111,23 @@
      (TRIBAL_FAMILY_COLOR), and the value must match it. */
   --tribal-family: #8d006b;
 
+  /* IMPACT BRIEF (owner, 2026-12-03): the button's fills are the Command
+     Center kit's theme 47-A colours. Yellow is its "aberration", orange its
+     "junction", red the bright tier of its crimson (the red that theme gives
+     its primary controls and the top of its pulse); the pulse runs between
+     that red and the crimson itself on the theme's own 3.2 s period. The
+     ladder that picks a fill is src/config/brief-ladder.ts. */
+  --brief-white: #FFFFFF;
+  --brief-yellow: #F5D549;
+  --brief-orange: #D08A3E;
+  --brief-red: #D44A5E;
+  --brief-red-deep: #8F2233;
+  --brief-pulse-period: 3.2s;
+  /* The light halo that keeps the panel-coloured words readable as the pulse
+     darkens (the words are #141414: about 4.3 to 1 on the bright red, 2.1 to 1
+     on the crimson). It is absent at the bright end of the cycle. */
+  --brief-halo: rgba(255, 255, 255, 0.9);
+
   /* Typography: supplied Spartan MB display faces and renamed Heros body
      subsets. Each source licence and derivation receipt ships beside them. */
   --font-display: 'Spartan MB', 'DDM Glyph Fallback', 'DDM Orthography Fallback', system-ui, sans-serif;
@@ -1175,14 +1192,16 @@ button.conditions-metric:hover .conditions-action-hide {
 }
 
 /* The keyboard-reachable impact briefing trigger (#9): a full-width
-   secondary action below the region grid, shown only for a region anchored to
-   a single briefable boundary. */
+   secondary action in the region panel, shown for a chosen place or for a
+   region anchored to a single briefable boundary. This is the face the phone,
+   an embed and a collapsed panel keep; the desktop panel restyles the same
+   button as IMPACT BRIEF (below, with the place boxes). */
 .region-briefing-btn {
   appearance: none;
   width: 100%;
   margin-top: 8px;
   /* Four pixels above and below: the door's two lines (the chosen place's
-     name, then "Open briefing") fit the row the shell reserves for it. */
+     name, then "Open briefing") fit the 38px minimum height. */
   padding: 4px 12px;
   min-height: 38px;
   background: var(--accent-soft);
@@ -1197,9 +1216,10 @@ button.conditions-metric:hover .conditions-action-hide {
   cursor: pointer;
   transition: all 0.12s ease;
 }
-/* The one door carries the chosen place's name (visual uniformity wave 1,
-   repair R2): the name whole, on as many balanced lines as it needs and
-   never cut, over the words "Open briefing". Both lines keep the door's
+/* Where the desktop panel is not showing (the phone, an embed, a collapsed
+   panel) the one door carries the chosen place's name (visual uniformity
+   wave 1, repair R2): the name whole, on as many balanced lines as it needs
+   and never cut, over the words "Open briefing". Both lines keep the door's
    colour, so the hover and pressed faces hold. */
 .region-briefing-place,
 .region-briefing-action {
@@ -1219,10 +1239,11 @@ button.conditions-metric:hover .conditions-action-hide {
   display: none;
 }
 
-/* The region list stays hidden in Brief only while it occupies its static
-   fallback seat. The mounted desktop Brief shell rehosts the SAME panel as
-   its current-region jump; console, mobile, embed, collapse, and pre-mount
-   keep the established fallback and sheet behavior. */
+/* The region panel stays hidden in Brief only while it occupies its static
+   fallback seat. The mounted desktop shell rehosts the SAME panel, in Brief
+   and in Console, directly under the search as the location drop-down, with
+   the spacer line, IMPACT BRIEF and the readings below it; mobile, embed,
+   collapse, and pre-mount keep the established fallback and sheet behavior. */
 #app.view-brief #panel-region-home + #panel-region {
   display: none;
 }
@@ -2689,6 +2710,13 @@ button.conditions-metric:hover .conditions-action-hide {
   white-space: nowrap;
   font-feature-settings: 'tnum' 1;
   font-variant-numeric: tabular-nums lining-nums;
+}
+/* A Tribe's formal or joint name can be longer than the readout is wide: it
+   wraps, so the name is shown whole. */
+.hover-item--tribal {
+  white-space: normal;
+  overflow-wrap: break-word;
+  text-align: center;
 }
 .hover-label {
   margin-right: 5px;
@@ -7855,11 +7883,13 @@ a.impact-resource-link::after {
 
 /* ----------------------------------------------------------------------------
    S4: the main-screen shell (the 2026-07-18 design record; D-0.7.0-042/052/
-   072/074). Desktop Brief order: VIEW, CONDITIONS IN VIEW, CURRENT REGION,
-   CONTINENTAL MINIMAP, WHEN, SHARE, REFINE. The no-scroll contract and the
-   three-band height behavior live at the end of this section. Below 720px
-   the mobile sheet and hazard rail carry the decisions, and embeds keep
-   their shipped surface.
+   072/074). Desktop shell order (src/ui/island/shell.tsx): the hazard mode
+   buttons, the time horizons, the continental minimap, then the place boxes
+   (the search above the location drop-down), the spacer line, IMPACT BRIEF
+   and the readings. The no-scroll contract and the three-band height
+   behavior live at the end of this section. Below 720px the mobile sheet
+   and hazard rail carry the decisions, and embeds keep their shipped
+   surface.
    ---------------------------------------------------------------------------- */
 
 .shell {
@@ -7881,59 +7911,489 @@ a.impact-resource-link::after {
   padding: 0;
   border-bottom: 0;
 }
-/* The second row is the briefing door's seat. It is reserved in every state,
-   empty while the door is hidden (the "Pick a place" line left it, owner
-   2026-11-21), so #brief-search below never moves when the door appears or
-   disappears (the 2026-09-13 stable-position rule). The door's row is
-   the touch floor on every pointer: that holds its two lines, a chosen
-   place's one-line name over "Open briefing" (repair R2). A name that
-   needs a second line is never cut, so it alone grows the row. */
+/* THE PLACE BOXES (owner, 2026-12-03). On the desktop, in Brief and in
+   Console, the search sits directly above the location drop-down, and the two
+   are one width and one height (--place-box-h; a coarse pointer lifts it to
+   the touch floor). Neither opens anything inside the panel: the results and
+   the location list open to the side, over the map, in the flyout below.
+   THE SPACER LINE is drawn directly under the two boxes, across the panel's
+   width; IMPACT BRIEF and the readings come under it once something is
+   selected, and nothing is reserved for them before that. */
+.shell { --place-box-h: 38px; }
+.place-rule { display: none; }
+#shell-refine-host .ddm-search { display: block; }
+#shell-refine-host .ddm-search-input,
+#shell-region-host .region-select {
+  display: block;
+  width: 100%;
+  height: var(--place-box-h);
+  min-height: var(--place-box-h);
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+}
 #shell-region-host > #panel-region {
-  --shell-region-row: 38px;
-  display: grid;
-  grid-template-rows: minmax(var(--shell-region-row), auto) minmax(var(--touch-target), auto);
-  gap: 8px;
-}
-#shell-region-host .region-briefing-btn { margin-top: 0; }
-
-/* THE RESULTS BAND (owner, 2026-11-21). In desktop Brief the search's results
-   own the space under the box that the Place and Layer doors left. The search
-   is a two-row grid, the box and then a band of one fixed height, so typing,
-   results arriving and clearing move nothing in the column (the 2026-09-13
-   stable-position rule). The band is the height the doors and the Tribal
-   Nations button gave back (two 36px control rows and their 12px of gaps), so
-   the column is no taller than it was and Wildfire's 3D stack still fits the
-   screens it fitted. A result with its second line (a land area, a source) fits the band;
-   a longer list keeps its own height and runs down over the controls under
-   the band, on the column's own surface, and scrolls past --brief-results-max.
-   The Brief head is seated here only in desktop Brief
-   (src/ui/island/shell.tsx); every other search host keeps its own list. */
-#shell-refine-host {
-  --brief-results-h: 84px;
-  --brief-results-max: 320px;
-}
-#shell-refine-host .ddm-search {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto var(--brief-results-h);
+  gap: 10px;
 }
-#shell-refine-host .ddm-search-results {
-  position: relative;
-  z-index: 2;
-  align-self: start;
-  max-height: var(--brief-results-max);
+#shell-region-host .place-rule {
+  display: block;
+  height: 0;
+  margin: 0 calc(-1 * var(--gutter));
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+/* The line sits 4px under the drop-down, not a whole 10px grid gap: the
+   drop-down gives 6px of its own track back to the gap, which draws the line
+   up to it and leaves the 10px under the line (and between the search and the
+   drop-down) as it was. Near enough to read as directly below, far enough
+   that the line and the drop-down's own border stay two edges. */
+#shell-region-host .region-select { margin-bottom: -6px; }
+#shell-region-host .region-briefing-btn,
+#shell-region-host .sidebar-control-note { margin-top: 0; }
+@media (min-width: 721px) {
+  /* The line moved up under the place boxes, so the shell panel draws none of
+     its own and keeps no empty band under it. A collapsed panel is hidden
+     whole (visibility and zero width), so it loses no edge anyone sees. */
+  #app:not(.embed) #shell-panel {
+    padding-bottom: 10px;
+    border-bottom: 0;
+  }
+}
+
+/* THE FLYOUT (owner, 2026-12-03; src/ui/flyout.ts). One glass surface that
+   opens to the right of the panel, over the map, as wide as the Key drop-down:
+   the location list, the search results and the ocean box's DETAIL. The
+   surface stays where it is in the page and is shown in the top layer, so the
+   panel's fade mask and the map's paint order cannot cut it. The script
+   writes top, left, width and the height limit; the look is the Key's own
+   glass with the Key's ink (hazard-indicators.css). */
+@media (min-width: 721px) {
+  .ddm-flyout:popover-open {
+    --fg-2: var(--ink-soft);
+    --fg-3: var(--ink-soft);
+    --accent: var(--ink);
+    --accent-strong: var(--ink-soft);
+    position: fixed;
+    inset: auto;
+    display: block;
+    margin: 0;
+    padding: 6px;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    color: var(--ink);
+    background: var(--glass-read);
+    border: 1px solid var(--ink-soft);
+    border-radius: var(--radius-md);
+    -webkit-backdrop-filter: blur(var(--rich-black-blur));
+    backdrop-filter: blur(var(--rich-black-blur));
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.16);
+  }
+  .ddm-flyout:popover-open::-webkit-scrollbar { width: var(--col-scrollbar); }
+  .ddm-flyout:popover-open::-webkit-scrollbar-thumb { background: var(--ink-soft); }
+  .ddm-flyout:popover-open:focus-visible {
+    outline: 2px solid var(--focus-inner);
+    outline-offset: 0;
+  }
+  /* The search results in the flyout: the same groups and rows as the inline
+     list. A plain block, not the inline list's flex column, so a list cut to
+     the band scrolls instead of squeezing its rows. */
+  .ddm-search-results.ddm-flyout:popover-open {
+    display: block;
+    max-height: none;
+  }
+  .ddm-flyout .ddm-search-group + .ddm-search-group { margin-top: 8px; }
+  /* A row under the pointer or the keyboard, on glass. */
+  .ddm-flyout .ddm-search-result:hover,
+  .ddm-flyout .ddm-search-result.is-active,
+  .region-flyout-option:hover,
+  .region-flyout-option.is-active {
+    background: var(--glass-press);
+    border-color: var(--ink-soft);
+  }
+}
+
+/* The location list (src/ui/region-flyout.ts): the drop-down's own groups and
+   options, drawn in the flyout with the look of the search rows. */
+.region-flyout-group + .region-flyout-group { margin-top: 6px; }
+.region-flyout-group-title {
+  font-family: var(--font-display);
+  font-size: 10px;
+  font-weight: var(--fw-subtitle);
+  letter-spacing: var(--track-caps-sm);
+  text-transform: uppercase;
+  color: var(--fg-3);
+  padding: 4px 8px 2px;
+}
+.region-flyout-option {
+  display: flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 3px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  font-family: var(--font-display);
+  font-size: 12px;
+  font-weight: var(--fw-subtitle);
+  color: var(--fg-0);
+  cursor: pointer;
+}
+/* The location in effect wears the selected (inverted) face. */
+.region-flyout-option[aria-selected='true'] {
+  forced-color-adjust: none; /* FORCED COLOURS, app.css */
+  background: var(--face-selected);
+  color: var(--ink-on-selected);
+  border-color: var(--face-selected);
+}
+@media (pointer: coarse) {
+  .region-flyout-option { min-height: var(--touch-target); }
+}
+
+/* IMPACT BRIEF (owner, 2026-12-03; src/ui/brief-indicators.ts). On the
+   desktop panel the region panel's one briefing door is a plain rectangle,
+   the drop-down's own width and height, reading IMPACT BRIEF. Once the
+   selection's readings are in it wears a solid fill, with the words in the
+   panel's own background colour; until then it keeps the face it always had.
+   The fills, lowest to highest: white, Command Center yellow, orange, red,
+   and a pulse that runs smoothly from that red to dark red. The phone, an
+   embed and a collapsed panel never carry data-brief-fill and keep their
+   own button. */
+@keyframes brief-pulse-bg {
+  0%, 100% { background-color: var(--brief-red); }
+  50% { background-color: var(--brief-red-deep); }
+}
+@keyframes brief-pulse-border {
+  0%, 100% { border-color: var(--brief-red); }
+  50% { border-color: var(--brief-red-deep); }
+}
+/* The panel-coloured words are #141414: about 4.3 to 1 on the bright red and
+   only 2.1 to 1 on the crimson. A soft light halo (two white shadows, 2px and
+   5px) grows from nothing at the bright end to full strength at the crimson,
+   on the same period, delay and easing as the fill, so the letters keep a
+   readable edge through the whole cycle. */
+@keyframes brief-pulse-halo {
+  0%, 100% { text-shadow: 0 0 2px rgba(255, 255, 255, 0), 0 0 5px rgba(255, 255, 255, 0); }
+  50% { text-shadow: 0 0 2px var(--brief-halo), 0 0 5px var(--brief-halo); }
+}
+#shell-region-host .region-briefing-btn {
+  height: var(--place-box-h);
+  min-height: var(--place-box-h);
+  padding: 0 12px;
+  font-size: 12px;
+  font-weight: var(--fw-strong);
+  letter-spacing: var(--track-caps-sm);
+  text-align: center;
+}
+@media (min-width: 721px) {
+  .app-shell:not(.embed) #sidebar .region-briefing-btn[data-brief-fill]:not([data-brief-fill='plain']),
+  .app-shell:not(.embed) #sidebar .region-briefing-btn[data-brief-fill]:not([data-brief-fill='plain']):hover {
+    forced-color-adjust: none; /* FORCED COLOURS, app.css */
+    color: var(--bg-1);
+    background: var(--brief-fill);
+    border-color: var(--brief-fill);
+  }
+  .app-shell:not(.embed) #sidebar .region-briefing-btn[data-brief-fill]:not([data-brief-fill='plain']):hover {
+    filter: brightness(1.08);
+  }
+  .region-briefing-btn[data-brief-fill='white'] { --brief-fill: var(--brief-white); }
+  .region-briefing-btn[data-brief-fill='yellow'] { --brief-fill: var(--brief-yellow); }
+  .region-briefing-btn[data-brief-fill='orange'] { --brief-fill: var(--brief-orange); }
+  .region-briefing-btn[data-brief-fill='red'],
+  .region-briefing-btn[data-brief-fill='pulse'] { --brief-fill: var(--brief-red); }
+  /* The pulse takes its place in the cycle from the page's clock (the script
+     writes --brief-pulse-delay once, when the pulse starts), so the button,
+     the fire squares and the fire outlines move together. */
+  .app-shell:not(.embed) #sidebar .region-briefing-btn[data-brief-fill='pulse'] {
+    animation:
+      brief-pulse-bg var(--brief-pulse-period) ease-in-out infinite,
+      brief-pulse-border var(--brief-pulse-period) ease-in-out infinite,
+      brief-pulse-halo var(--brief-pulse-period) ease-in-out infinite;
+    animation-delay: var(--brief-pulse-delay, 0s);
+  }
+}
+
+/* THE BOX OF READINGS, under IMPACT BRIEF: nothing in the default view, the
+   selection's rows once something is selected. Every row is a colour square
+   and one line of text, in one style. A fire row and the heat row are
+   buttons and carry an outline; pressed, a row inverts (the row fills, the
+   square and the words take the panel's colour). */
+.region-indicators { display: none; }
+#shell-region-host .region-indicators:not([hidden]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+}
+.brief-rows {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+}
+.brief-rows:empty { display: none; }
+/* The fires keep a list of their own, so many fires scroll inside it and the
+   rows under them stay where they are. rtl puts the scroll bar on the left;
+   each row reads left to right as ever. */
+.brief-fires {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  max-height: 164px;
   overflow-y: auto;
   overscroll-behavior: contain;
-  background: var(--bg-1);
+  direction: rtl;
 }
-#shell-refine-host .ddm-search-results:not(:empty) {
-  padding-bottom: 8px;
+.brief-fires > * { direction: ltr; }
+.brief-fires::-webkit-scrollbar { width: var(--col-scrollbar); }
+.brief-fires::-webkit-scrollbar-thumb { background: var(--line-strong); }
+.brief-row {
+  appearance: none;
+  position: relative;
+  display: grid;
+  grid-template-columns: 12px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 28px;
+  margin: 0;
+  padding: 4px 8px;
+  background: transparent;
+  color: var(--fg-0);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  font-family: var(--font-display);
+  font-size: 12px;
+  font-weight: var(--fw-subtitle);
+  letter-spacing: 0.01em;
+  line-height: 1.3;
+  text-align: left;
 }
-/* A list that runs over the controls under the band folds away once focus
-   leaves the search, so it never hides a control focus or a pointer goes to
-   next (WCAG 2.4.11); the typed words stay and the list returns on focus. */
-#shell-refine-host .ddm-search:not(:focus-within) .ddm-search-results {
-  visibility: hidden;
+button.brief-row { cursor: pointer; }
+.brief-swatch,
+.brief-row-text {
+  position: relative;
+  z-index: 1;
+}
+.brief-swatch {
+  width: 12px;
+  height: 12px;
+  background: var(--row-color, var(--fg-2));
+  border: 1px solid var(--rule-control);
+}
+/* One line, cut with an ellipsis; the row's title carries the whole text.
+   The padding is room inside the clip for a fire row's halo, which the clip
+   would otherwise cut, and the equal negative margin takes it back. */
+.brief-row-text {
+  min-width: 0;
+  overflow: hidden;
+  padding: 4px;
+  margin: -4px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+button.brief-row:focus-visible {
+  outline: 2px solid var(--focus-inner);
+  outline-offset: 0;
+  box-shadow: 0 0 0 4px var(--focus-outer);
+}
+/* The heat row: an outline in the words' own colour; pressed, it fills with
+   the product's colour (--row-color, written on the row by the script) and
+   the square and the words take the panel's. */
+.brief-row--heat { border-color: var(--fg-0); }
+.brief-row--heat:hover { background: var(--surface-hover); }
+.brief-row--heat[aria-pressed='true'] {
+  forced-color-adjust: none; /* FORCED COLOURS, app.css */
+  background: var(--row-color, var(--fg-0));
+  border-color: var(--row-color, var(--fg-0));
+  color: var(--bg-1);
+}
+/* Some products are dark (Extreme Heat Watch is maroon), and the panel-coloured
+   words on them need the same light edge the pulse gives its words. */
+.brief-row--heat[aria-pressed='true'] .brief-row-text {
+  text-shadow: 0 0 2px var(--brief-halo), 0 0 5px var(--brief-halo);
+}
+/* A fire row: the square and the outline are the pulsing red, in step with
+   the button. The fill that shows when the row is pressed pulses under the
+   words the whole time and is only uncovered then, so nothing restarts and
+   falls out of step. */
+.brief-row--fire {
+  border-color: var(--brief-red);
+  animation: brief-pulse-border var(--brief-pulse-period) ease-in-out infinite;
+  animation-delay: var(--brief-pulse-delay, 0s);
+}
+.brief-row--fire .brief-swatch {
+  background: var(--brief-red);
+  border-color: transparent;
+  animation: brief-pulse-bg var(--brief-pulse-period) ease-in-out infinite;
+  animation-delay: var(--brief-pulse-delay, 0s);
+}
+.brief-row--fire::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: var(--brief-red);
+  opacity: 0;
+  animation: brief-pulse-bg var(--brief-pulse-period) ease-in-out infinite;
+  animation-delay: var(--brief-pulse-delay, 0s);
+}
+.brief-row--fire:hover::before { opacity: 0.2; }
+.brief-row--fire[aria-pressed='true'] {
+  forced-color-adjust: none; /* FORCED COLOURS, app.css */
+  color: var(--bg-1);
+}
+.brief-row--fire[aria-pressed='true']::before { opacity: 1; }
+/* Pressed, the words sit on the pulsing fill, so they carry IMPACT BRIEF's
+   halo on the same clock. Like the fill, the halo runs under every fire row
+   all the time and is clear until the row is pressed, so a press starts
+   nothing that could fall out of step. */
+.brief-row--fire .brief-row-text {
+  animation: brief-pulse-halo var(--brief-pulse-period) ease-in-out infinite;
+  animation-delay: var(--brief-pulse-delay, 0s);
+}
+.brief-row--fire:not([aria-pressed='true']) .brief-row-text { --brief-halo: rgba(255, 255, 255, 0); }
+/* Pressed, the square takes the panel's colour: an inset shadow covers its
+   own colour (and a fire square's pulse) without stopping anything. */
+.brief-row[aria-pressed='true'] .brief-swatch {
+  box-shadow: inset 0 0 0 1em var(--bg-1);
+  border-color: var(--bg-1);
+}
+/* Reduced motion (owner, 2026-12-03): no pulse, the steady red, and no halo
+   (the bright red is readable as it stands). This block follows the pulse
+   rules above so it wins over them. */
+@media (prefers-reduced-motion: reduce) {
+  .app-shell:not(.embed) #sidebar .region-briefing-btn[data-brief-fill='pulse'],
+  .brief-row--fire,
+  .brief-row--fire .brief-swatch,
+  .brief-row--fire .brief-row-text,
+  .brief-row--fire::before { animation: none; }
+}
+.brief-row[hidden] { display: none; }
+@media (pointer: coarse) {
+  .brief-row { min-height: var(--touch-target); }
+  .brief-fires { max-height: 236px; }
+}
+
+/* THE OCEAN'S ROWS, in ENSO (src/ui/ocean-box.ts): after a click on the
+   ocean, the clicked spot's colour and the scale's words for it, the index
+   graph, and DETAIL. DETAIL is a button with a white outline and white
+   words; its flyout holds the full ENSO chain. */
+.brief-ocean:not([hidden]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+.brief-ocean-graph {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  margin: 0;
+}
+.brief-ocean-graph[hidden] { display: none; }
+.brief-ocean-title {
+  display: block;
+  font-family: var(--font-display);
+  font-size: 12px;
+  /* A step above the ocean row's own words (--fw-subtitle), so the title
+     resets the reader's context before the graph. */
+  font-weight: var(--fw-title);
+  letter-spacing: 0.01em;
+  color: var(--fg-0);
+}
+.brief-ocean-plain,
+.brief-ocean-note {
+  display: block;
+  margin: 2px 0 0;
+  font-family: var(--font-body);
+  font-size: 11px;
+  font-weight: var(--fw-body);
+  line-height: 1.4;
+  color: var(--fg-1);
+}
+.brief-ocean-note[hidden] { display: none; }
+.brief-detail-btn {
+  appearance: none;
+  width: 100%;
+  min-height: var(--ctl-min-h);
+  padding: var(--ctl-pad);
+  background: transparent;
+  color: var(--brief-white);
+  border: 1px solid var(--brief-white);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-display);
+  font-size: 12px;
+  font-weight: var(--fw-strong);
+  letter-spacing: var(--track-caps-sm);
+  text-align: center;
+  cursor: pointer;
+}
+.brief-detail-btn[hidden] { display: none; }
+.brief-detail-btn:hover,
+.brief-detail-btn[aria-expanded='true'] {
+  forced-color-adjust: none; /* FORCED COLOURS, app.css */
+  background: var(--brief-white);
+  color: var(--bg-1);
+}
+.brief-detail-btn:focus-visible {
+  outline: 2px solid var(--focus-inner);
+  outline-offset: 0;
+  box-shadow: 0 0 0 4px var(--focus-outer);
+}
+@media (pointer: coarse) {
+  .brief-detail-btn { min-height: var(--touch-target); }
+}
+/* DETAIL can open as a flyout or expand in the panel. */
+.enso-detail[hidden] { display: none; }
+
+/* FORCED COLOURS for the faces above that opt out of the system's repainting:
+   a filled IMPACT BRIEF, a pressed heat row, a pressed fire row, and DETAIL
+   hovered or open. Their authored colours are an issuer's hue, white or the
+   panel's dark, and the system's Canvas takes the place of the panel's dark,
+   so a light Canvas or a chosen palette erased the face from its words. Each
+   wears the system's selected pair instead (--face-selected on
+   --ink-on-selected: Highlight on HighlightText, set at the top of this
+   file), as every other selected face does. The pulse stands down to the
+   steady face; the rows and the button's spoken name carry what was found.
+   The colour squares are data, not chrome, and keep their colour. This block
+   follows the rules it overrides so that no !important is needed. */
+@media (forced-colors: active) {
+  .brief-swatch { forced-color-adjust: none; }
+  .app-shell:not(.embed) #sidebar .region-briefing-btn[data-brief-fill]:not([data-brief-fill='plain']),
+  .app-shell:not(.embed) #sidebar .region-briefing-btn[data-brief-fill]:not([data-brief-fill='plain']):hover {
+    forced-color-adjust: none; /* FORCED COLOURS, app.css */
+    color: var(--ink-on-selected);
+    background: var(--face-selected);
+    border-color: var(--face-selected);
+    filter: none;
+    animation: none;
+  }
+  .brief-row--heat[aria-pressed='true'],
+  .brief-row--fire[aria-pressed='true'] {
+    forced-color-adjust: none; /* FORCED COLOURS, app.css */
+    color: var(--ink-on-selected);
+    background: var(--face-selected);
+    border-color: var(--face-selected);
+    animation: none;
+  }
+  .brief-row--fire[aria-pressed='true']::before {
+    forced-color-adjust: none; /* FORCED COLOURS, app.css */
+    background: var(--face-selected);
+    animation: none;
+  }
+  .brief-row--fire[aria-pressed='true'] .brief-row-text { animation: none; }
+  .brief-row--heat[aria-pressed='true'] .brief-row-text { text-shadow: none; }
+  .brief-row[aria-pressed='true'] .brief-swatch {
+    box-shadow: inset 0 0 0 1em var(--ink-on-selected);
+    border-color: var(--ink-on-selected);
+  }
+  .brief-detail-btn:hover,
+  .brief-detail-btn[aria-expanded='true'] {
+    forced-color-adjust: none; /* FORCED COLOURS, app.css */
+    color: var(--ink-on-selected);
+    background: var(--face-selected);
+    border-color: var(--face-selected);
+  }
 }
 
 /* Optional controls and live explanations expand below the shared doors. */
@@ -8080,7 +8540,8 @@ a.impact-resource-link::after {
    in the left column: the modes, the horizons and the 3D Fire stack (the
    Place and Layer doors are map cells now, owner 2026-11-21). Its values are the
    --ctl-* tokens; a coarse pointer lifts --ctl-min-h to the touch floor.
-   Labels are mixed case; uppercase belongs to section heads. The pressed
+   Labels are mixed case, except the mode buttons, which read in capitals
+   (DROUGHT, WILDFIRE, EXTREME HEAT, ENSO; owner 2026-12-03). The pressed
    face is SELECTED INVERTS, near the end of this file. */
 .shell-cluster-btn,
 .shell-horizon-btn,
@@ -8105,6 +8566,9 @@ a.impact-resource-link::after {
     color var(--dur-micro) var(--ease-standard),
     border-color var(--dur-micro) var(--ease-standard);
 }
+/* The mode buttons alone read in capitals, at the face's own spacing. The
+   markup and the accessible names stay mixed case. */
+.shell-cluster-btn { text-transform: uppercase; }
 :is(.shell-cluster-btn, .shell-horizon-btn, .shell-fire3d-btn, .shell-fire3d-layer):hover {
   background: var(--bg-2);
   border-color: var(--line-strong);
@@ -8682,9 +9146,10 @@ a.impact-resource-link::after {
    record section 5: the SHAPE; the rendered spike sets the numbers).
 
    >= 721px wide (the desktop shell):
-     - #panel-region moves into the ordered Brief shell after the conditions
-       read and before the minimap. The original node returns to its static
-       seat for console, mobile, embed, collapse, and pre-mount.
+     - The search and #panel-region (the location drop-down, the spacer line,
+       IMPACT BRIEF and the readings) move into the shell after the minimap,
+       in Brief and in Console. Each original node returns to its static
+       seat for mobile, embed, collapse, and pre-mount.
      - The desktop Brief column hides the full #time-bar (console and
        mobile keep the full rail); the compact date line sits at the
        column foot and reads in Console only (owner 2026-11-13).
@@ -8818,7 +9283,7 @@ a.impact-resource-link::after {
    authored geometry; the Hawaii frame is already larger than this floor
    and ALL receives the explicit width accommodation. */
 @media (pointer: coarse) and (min-width: 721px) {
-  #shell-region-host > #panel-region { --shell-region-row: var(--touch-target); }
+  .shell { --place-box-h: var(--touch-target); }
   .shell-cluster-btn,
   .shell-horizon-btn,
   .shell-popover-door,

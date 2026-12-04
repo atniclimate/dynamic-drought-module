@@ -15,6 +15,55 @@ function functionBody(source, name) {
   return stripTypeScriptTypes(body.replace(/^export\s+/, ''));
 }
 
+test('an explicit geography choice retries the desktop brief after a chunk failure', async () => {
+  const source = readFileSync(SIDEBAR, 'utf8');
+  const map = {};
+  class HTMLButtonElement {}
+  class HTMLSelectElement {}
+  const button = new HTMLButtonElement();
+  const select = new HTMLSelectElement();
+  const region = 'national';
+  const mounts = [];
+  const refreshed = [];
+  let loads = 0;
+  const dependencies = {
+    desktopPanelShowing: () => true,
+    document: { getElementById: (id) => id === 'region-briefing-btn' ? button : select },
+    HTMLButtonElement,
+    HTMLSelectElement,
+    STATE: { currentRegion: region },
+    releaseDoorSelection() {},
+    updateRegionBriefingTrigger: (key) => refreshed.push(key),
+    console: { warn() {} },
+    async loadDesktopBrief() {
+      loads += 1;
+      if (loads === 1) throw new Error('transient chunk rejection');
+      return { mountDesktopBrief: (...args) => mounts.push(args) };
+    }
+  };
+  const { maybeLoadDesktopBrief, chooseDoorGeography } = new Function(
+    ...Object.keys(dependencies),
+    `let desktopBrief; let loadingDesktopBrief = false;
+    ${functionBody(source, 'maybeLoadDesktopBrief')}
+    ${functionBody(source, 'chooseDoorGeography')}
+    return { maybeLoadDesktopBrief, chooseDoorGeography };`
+  )(...Object.values(dependencies));
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+  maybeLoadDesktopBrief(map);
+  await settle();
+  assert.equal(loads, 1);
+  assert.deepEqual(mounts, []);
+
+  chooseDoorGeography(map);
+  chooseDoorGeography(map);
+  await settle();
+  chooseDoorGeography(map);
+  assert.equal(loads, 2);
+  assert.deepEqual(mounts, [[map, button, select]]);
+  assert.deepEqual(refreshed, [region]);
+});
+
 function setup() {
   const source = readFileSync(SIDEBAR, 'utf8');
   const names = ['dropPlaceView', 'noteViewLeftRegion', 'dropMovedPlaceView', 'syncRegionSelect'];

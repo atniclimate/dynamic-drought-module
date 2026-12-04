@@ -35,6 +35,13 @@
 .enso-chain-panel .evidence-chain {
   margin: 0;
 }
+/* On the desktop the chain is read in DETAIL, the glass flyout the ocean
+   box's DETAIL button opens (owner 2026-12-03). The flyout is the frame, so
+   the panel keeps only a little room inside it and draws no rule of its own. */
+#enso-detail > .enso-chain-panel {
+  padding: 6px 8px 10px;
+  border-bottom: 0;
+}
 
 /* ---- The overview strip: the five links at a glance ------------------------ */
 

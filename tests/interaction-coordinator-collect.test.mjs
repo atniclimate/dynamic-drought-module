@@ -31,7 +31,7 @@ const STUBS = {
   'maplibre-gl':
     'export class Popup { constructor(options) { globalThis.__ddmPopupOptions = options; throw new Error("RENDER_REACHED at Popup"); } }',
   impactPanel:
-    'export function openImpactPanel() { throw new Error("stub openImpactPanel"); } export function nextBriefingIntent() { return 0; } export function isCurrentBriefingIntent() { return false; } export function openTechnicalInformation() { throw new Error("stub openTechnicalInformation"); }',
+    'export function openImpactPanel() { throw new Error("stub openImpactPanel"); } export function nextBriefingIntent() { return 0; } export function reserveBriefingIntent() { return 0; } export function isCurrentBriefingIntent() { return false; } export function openTechnicalInformation() { throw new Error("stub openTechnicalInformation"); } export function needsBriefingOutline() { return false; } export function openClickedAreaBriefing() { throw new Error("stub openClickedAreaBriefing"); }',
   deepLink: 'export function openStateBriefing() { throw new Error("stub openStateBriefing"); }',
   mobileSheet: 'export function isSheetActive() { return false; }',
   studioRoute: 'export function studioOwnsScreen() { return false; } export function onStudioRouteChange() { return () => {}; }'
@@ -46,6 +46,7 @@ registerHooks({
     if (fromTs && /\/ui\/impact-panel$/.test(specifier)) return { url: stubUrl(STUBS.impactPanel), shortCircuit: true };
     if (fromTs && /\/state\/deep-link$/.test(specifier)) return { url: stubUrl(STUBS.deepLink), shortCircuit: true };
     if (fromTs && /\/ui\/mobile-sheet$/.test(specifier)) return { url: stubUrl(STUBS.mobileSheet), shortCircuit: true };
+    if (fromTs && /\/ui\/place-frame$/.test(specifier)) return { url: stubUrl('export function frameSelectedPlace() {}'), shortCircuit: true };
     if (fromTs && /\/state\/studio-route$/.test(specifier)) return { url: stubUrl(STUBS.studioRoute), shortCircuit: true };
     // The extensionless relative specifiers the bundler resolves
     // (tests/boot-idle-seam.test.mjs, the same hook).

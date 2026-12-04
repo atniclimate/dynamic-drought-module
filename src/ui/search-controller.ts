@@ -8,16 +8,19 @@
  * search (the console catalog, the Brief head, the mobile sheet), so all three
  * share ONE component and ONE routing brain.
  *
+ * A pick opens its briefing at once, except on the desktop panel (721 px and
+ * wider, panel open), where it selects the place and frames it, and the
+ * panel's IMPACT BRIEF button opens the briefing (pickOpensBriefing).
+ *
  * Four result kinds:
  *   - tribal a Tribal land area (LARNAME) or a Census AIANNH area
  *            (census:<code>) for a Tribe LAR cannot locate; locates it live,
- *            frames it, lights it, and opens its briefing (locateBoundary).
- *            A Nation neither source draws (hq:<Nation name>) opens at its
- *            headquarters town (openHeadquarters).
- *   - place  a state; opens its drought briefing (openStateBriefing).
+ *            frames it, lights it, and selects it (locateBoundary).
+ *            A Nation neither source draws (hq:<Nation name>) is selected at
+ *            its headquarters town (openHeadquarters).
+ *   - place  a state; selects it and frames it (openStateBriefing).
  *   - city   a major city from the shipped Natural Earth points; moves the
- *            camera and opens the briefing of the State that holds it (no
- *            layer change).
+ *            camera and selects the State that holds it (no layer change).
  *   - layer  a catalog layer; turns it on through the shared toggle command
  *            (which syncs the checkbox and respects surface exclusivity,
  *            exactly like a catalog toggle; no layer co-activates a partner
@@ -41,8 +44,8 @@ import { URLS } from '../config/urls';
 import { STATE_LABEL } from '../impact/resources';
 import type { StateCode } from '../impact/resources';
 import { buildBoundaryContext, buildHeadquartersContext, stateAreaNote } from '../impact/context';
-import { escapeSql, mergeArealGeometry } from '../util/arcgis-features';
-import { bboxCenter, bboxToContinuousBounds } from '../util/bbox';
+import { assertCompleteFeatureCollection, escapeSql, mergeArealGeometry } from '../util/arcgis-features';
+import { bboxToContinuousBounds } from '../util/bbox';
 import { geometryBboxAcrossAntimeridian } from '../util/antimeridian';
 import { briefingCameraPadding, openStateBriefing } from '../state/deep-link';
 import { showLocatedBoundary } from '../state/located-boundary';
@@ -67,11 +70,37 @@ import {
 } from './impact-panel';
 import { showToast } from './overlay';
 import { Search } from './island/search';
-import type { SearchItem } from './island/search';
+import type { SearchItem, SearchResultsHandle, SearchResultsParts } from './island/search';
+import { desktopPanelShowing } from './desktop-shell';
+import { openFlyout } from './flyout';
 // The same normalization the roster build and the search component use.
 import { foldSearchText } from '../util/search-fold';
 
 const LOCATE_TIMEOUT_MS = 12_000;
+
+/**
+ * Whether a pick opens its briefing now. On the desktop panel it only selects
+ * the place (and frames it): IMPACT BRIEF is the door to the briefing there
+ * (owner 2026-12-03). Every other shell opens it at once. Asked when the pick
+ * is acted on, after the pick's own lookups, not when it is made.
+ */
+function pickOpensBriefing(): boolean {
+  return !desktopPanelShowing();
+}
+
+/** The options of a State pick: a newer choice wins, and the desktop panel selects first. */
+function stateBriefingOptions(
+  intent: number,
+  fit: boolean
+): NonNullable<Parameters<typeof openStateBriefing>[2]> {
+  return {
+    fit,
+    guard: () => isCurrentBriefingIntent(intent),
+    get open() {
+      return pickOpensBriefing();
+    }
+  };
+}
 
 /** Places (states) and layers are available synchronously from the config tables. */
 function buildSyncItems(
@@ -298,10 +327,7 @@ async function locateBoundary(map: maplibregl.Map, spec: LocateSpec): Promise<vo
     // the same transport guard as the three live Tribal-geography layers).
     const res = await fetchBufferedWithBudget(spec.url, { cache: 'no-store' }, abort.signal, LOCATE_TIMEOUT_MS);
     if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
-    const json: unknown = await res.json();
-    // An ArcGIS host can answer HTTP 200 with an error envelope: unavailable, not empty.
-    if (isObject(json) && 'error' in json) throw new Error('ArcGIS error envelope');
-    fc = json as FeatureCollection;
+    fc = assertCompleteFeatureCollection(await res.json());
   } catch (err) {
     // A deliberate supersede is not an error to log or report; anything else is
     // surfaced honestly (the service failed, no result will appear).
@@ -311,7 +337,7 @@ async function locateBoundary(map: maplibregl.Map, spec: LocateSpec): Promise<vo
     return;
   }
 
-  const features = fc.features ?? [];
+  const { features } = fc;
   if (features.length === 0) {
     if (isCurrentBriefingIntent(intent)) {
       showToast(spec.emptyToast);
@@ -326,43 +352,43 @@ async function locateBoundary(map: maplibregl.Map, spec: LocateSpec): Promise<vo
   const aggregateGeometry =
     mergeArealGeometry(features) ?? features[0]?.geometry ?? null;
   const bbox = geometryBboxAcrossAntimeridian(aggregateGeometry);
-  if (bbox) {
-    const continuous = bboxToContinuousBounds(bbox);
-    map.fitBounds(
-      [
-        [continuous[0], continuous[1]],
-        [continuous[2], continuous[3]]
-      ],
-      // The pick opens its briefing on every shell, so the fit keeps the band
-      // it covers clear: the drawer's side on a desktop or tablet, the bottom
-      // sheet or its side drawer on a phone (the shared rule every briefing fit uses).
-      { padding: briefingCameraPadding(true) }
-    );
+  let lngLat: { lng: number; lat: number };
+  try {
+    if (!bbox) throw new Error('Missing Tribal land area boundary bounds.');
+    const { representativePoint } = await import('../util/point-in-polygon');
+    const point = representativePoint(aggregateGeometry, bbox);
+    if (!point) throw new Error('No interior point in the Tribal land area boundary.');
+    lngLat = point;
+  } catch (err) {
+    if (abort.signal.aborted || !isCurrentBriefingIntent(intent)) return;
+    console.warn('[search] Tribal land area interior point could not be resolved.', err);
+    showToast('Could not select this Tribal land area. Try again in a moment.');
+    return;
   }
+  // A newer selection during the lazy import wins: commit nothing stale.
+  if (abort.signal.aborted || !isCurrentBriefingIntent(intent)) return;
+
+  const continuous = bboxToContinuousBounds(bbox);
+  map.fitBounds(
+    [
+      [continuous[0], continuous[1]],
+      [continuous[2], continuous[3]]
+    ],
+    { padding: briefingCameraPadding(true) }
+  );
 
   // Surrounding areas for context; the located highlight guarantees THIS
   // land area reads regardless of the layer's clipped viewport.
   requestLayerOn(spec.layerKey);
 
   const primary = features[0]!;
-  // Dynamic import: point-in-polygon is briefing-cluster code the activation
-  // gate keeps out of the eager bundle. A failed chunk load falls back to the
-  // box centre so the search still selects the land area.
-  const lngLat = bbox
-    ? await import('../util/point-in-polygon').then(
-        (m) => m.representativePoint(aggregateGeometry, bbox),
-        () => bboxCenter(bbox)
-      )
-    : { lng: 0, lat: 0 };
-  // A newer selection during the lazy import wins: commit nothing stale.
-  if (abort.signal.aborted || !isCurrentBriefingIntent(intent)) return;
   // ORDER MATTERS: the located-boundary highlight records the selection
   // current when it is shown and clears on a close or a different subject
   // (the stage-5 major 4 fix), so the selection is set first and the
   // highlight for THIS subject renders after; any prior subject's is gone. A
-  // search pick asks for the place, so its briefing opens on every shell
-  // (owner 2026-11-13), as Locate and the Place studio do; a map click keeps
-  // summary-first (D-0.7.0-070) in the interaction coordinator.
+  // search pick asks for the place, so its briefing opens at once (owner
+  // 2026-11-13), as Locate and the Place studio do, unless the desktop panel
+  // is showing when the boundary has arrived: there the pick only selects.
   const rawContext = buildBoundaryContext(
     spec.kind,
     primary.properties ?? null,
@@ -371,12 +397,17 @@ async function locateBoundary(map: maplibregl.Map, spec: LocateSpec): Promise<vo
     spec.title
   );
   const context = {
-    ...(bbox ? { ...rawContext, bbox, pointInsidePlace: true, placeGeometry: aggregateGeometry } : rawContext),
+    ...rawContext,
+    bbox,
+    pointInsidePlace: true,
+    placeGeometry: aggregateGeometry,
     ...(spec.areaLabel ? { areaLabel: spec.areaLabel } : {}),
     ...(spec.landNote ? { landNote: spec.landNote } : {})
   };
   setPlaceSelection({ label: context.title, context });
-  openImpactPanel(context);
+  // Asked here, after the fetch and the import: the window may have crossed
+  // the desktop line while they ran.
+  if (pickOpensBriefing()) openImpactPanel(context);
   // The located overlay marks this subject; a place an earlier click lit is unlit.
   clearEmphasis(map);
   showLocatedBoundary(map, aggregateGeometry);
@@ -427,7 +458,8 @@ function locateCensusArea(map: maplibregl.Map, code: string, labels: LocateLabel
  * A city's briefing is its State's: the State that holds the city's point
  * (the shared resolver, rendered states layer first, then the bundled Census
  * outlines) opens with its own header, and the camera stays on the city
- * (fit: false). A point no State holds opens nothing; a newer choice wins.
+ * (fit: false). On the desktop panel that State is selected and IMPACT BRIEF
+ * opens the briefing. A point no State holds opens nothing; a newer choice wins.
  */
 async function openContainingStateBriefing(
   map: maplibregl.Map,
@@ -443,7 +475,7 @@ async function openContainingStateBriefing(
     const state = await resolveContainingState(map, { lng, lat }, abort.signal);
     // null: no State holds the point (silent, as a click outside every State). A failed read rejects into the catch.
     if (!state || abort.signal.aborted || !isCurrentBriefingIntent(intent)) return;
-    await openStateBriefing(map, state.code, { fit: false, guard: () => isCurrentBriefingIntent(intent) });
+    await openStateBriefing(map, state.code, stateBriefingOptions(intent, false));
   } catch (err) {
     // A newer pick aborted this lookup on purpose: nothing failed. Any other failure is shown, never silent (invariant 6).
     if (abort.signal.aborted || !isCurrentBriefingIntent(intent)) return;
@@ -452,10 +484,11 @@ async function openContainingStateBriefing(
   }
 }
 
-/** Move the camera to a point (a city, a headquarters town), clear of the briefing that opens beside it. */
+/** Move the camera to a point (a city, a headquarters town), clear of the phone's briefing sheet. */
 function easeToPoint(map: maplibregl.Map, center: [number, number]): void {
-  // The point lands in the part of the map the briefing leaves clear (the centre of the padded view;
-  // `offset` shifts this move only, unlike a persistent `padding`).
+  // On a phone the point lands in the part of the map the sheet leaves clear (the centre of the
+  // padded view; `offset` shifts this move only, unlike a persistent `padding`). Elsewhere the
+  // padding is even, the offset is zero and the point is centred.
   const pad = briefingCameraPadding(true);
   map.easeTo({
     center,
@@ -481,7 +514,7 @@ function openHeadquarters(map: maplibregl.Map, row: TribalHeadquarters): void {
   requestLayerOn('aiannh');
   const context = buildHeadquartersContext(row);
   setPlaceSelection({ label: context.title, context });
-  openImpactPanel(context);
+  if (pickOpensBriefing()) openImpactPanel(context);
   clearEmphasis(map);
 }
 
@@ -506,15 +539,15 @@ function selectResult(map: maplibregl.Map, item: SearchItem): void {
     // subscription above would fire too late; supersede the locate NOW.
     locateAbort?.abort();
     locateAbort = null;
-    // A search pick opens the State's briefing on every shell (owner 2026-11-13).
-    void openStateBriefing(map, item.id, {
-      fit: true,
-      guard: () => isCurrentBriefingIntent(intent)
-    });
+    // A search pick opens the State's briefing (owner 2026-11-13), except on
+    // the desktop panel, where it selects and frames the State and IMPACT
+    // BRIEF opens the briefing (owner 2026-12-03).
+    void openStateBriefing(map, item.id, stateBriefingOptions(intent, true));
     return;
   }
   if (item.kind === 'city') {
-    // A city moves the camera and opens its State's briefing; no layer change, so the mode stays as it is.
+    // A city moves the camera and takes its State as the pick (the briefing opens, or the State is
+    // selected on the desktop panel); no layer change, so the mode stays as it is.
     const intent = nextBriefingIntent();
     locateAbort?.abort();
     locateAbort = null;
@@ -580,10 +613,88 @@ export function buildSearchWiring(
 }
 
 /**
+ * The line of the result list held level with the typed text: the middle of
+ * the first line of the centre option's name. With an even count the extra
+ * option is below (eight options: three above the centre, four below). Options
+ * differ in height (a long name that wraps, a second line, a heading above),
+ * so this is measured from what is drawn, never computed from a row height.
+ */
+function searchCentreLine(listbox: HTMLElement): number {
+  const rows = listbox.querySelectorAll<HTMLElement>('[role="option"]');
+  const centre = rows[Math.floor((rows.length - 1) / 2)];
+  // A loading, unavailable or no-match line has no option: its own middle.
+  if (!centre) return listbox.offsetHeight / 2;
+  const name = centre.querySelector<HTMLElement>('.ddm-search-result-label') ?? centre;
+  // A wrapped name is level by its first line, not by the middle of the block.
+  const range = document.createRange();
+  range.selectNodeContents(name);
+  const firstLine = range.getClientRects()[0] ?? name.getBoundingClientRect();
+  return (
+    firstLine.top + firstLine.height / 2 - listbox.getBoundingClientRect().top + listbox.scrollTop
+  );
+}
+
+/**
+ * Show a search's results in the desktop shell's flyout: to the right of the
+ * panel, over the map, the centre option level with the typed text, shrinking
+ * around it as typing narrows the list, filling the band and scrolling inside
+ * it when the options are many. A press anywhere outside the flyout and the
+ * box, Escape, focus leaving the box and the list, a change of view or width,
+ * or another flyout taking the screen closes the flyout and clears the box.
+ * Only the component handing the list back (the handle's `dispose`) leaves the
+ * box as it is. Off the desktop shell this answers null and the list stays
+ * under the box.
+ */
+export function attachSearchFlyout(parts: SearchResultsParts): SearchResultsHandle | null {
+  const { input, listbox, close } = parts;
+  const flyout = openFlyout({
+    surface: listbox,
+    anchor: input,
+    fit: 'hold',
+    line: searchCentreLine,
+    release: true,
+    onClose: (reason) => {
+      input.removeEventListener('focusout', onFocusOut);
+      listbox.removeEventListener('focusout', onFocusOut);
+      // The list has gone back inline, so a search that goes on would show it
+      // there on the panel: the box is cleared and the component forgets this handle.
+      if (reason !== 'dispose') close();
+    }
+  });
+  if (flyout === null) return null;
+  // Tab away from the box or from the list is a press elsewhere by keyboard. A
+  // window losing focus names no next element and leaves the list as it is.
+  function onFocusOut(event: FocusEvent): void {
+    const next = event.relatedTarget;
+    if (!(next instanceof Node) || input.contains(next) || listbox.contains(next)) return;
+    flyout?.close('outside');
+  }
+  input.addEventListener('focusout', onFocusOut);
+  listbox.addEventListener('focusout', onFocusOut);
+  return {
+    reposition: () => flyout.reposition(),
+    dispose: () => flyout.close('dispose')
+  };
+}
+
+export interface SearchMountOptions {
+  /** Show the results in the desktop shell's flyout (the Brief head). */
+  readonly flyout?: boolean;
+}
+
+/**
  * Render the search into a container (the Brief head, the mobile sheet at-hand
  * block). The console catalog mounts it through the island itself; these other
  * hosts call here. Same component, same wiring, one search experience.
  */
-export function mountSearchInto(map: maplibregl.Map, container: HTMLElement): void {
-  render(h(Search, buildSearchWiring(map)), container);
+export function mountSearchInto(
+  map: maplibregl.Map,
+  container: HTMLElement,
+  options?: SearchMountOptions
+): void {
+  const wiring = buildSearchWiring(map);
+  render(
+    h(Search, options?.flyout ? { ...wiring, attachResults: attachSearchFlyout } : wiring),
+    container
+  );
 }

@@ -25,7 +25,7 @@ globalThis.document = { getElementById: (id) => (id === 'hover-inspector' ? el :
 globalThis.window = { requestAnimationFrame: (fn) => fn() };
 const { initHoverInspector } = await import(new URL('../src/ui/hover-inspector.ts', import.meta.url).href);
 
-function hoverText(layers) {
+function hoverOn(layers) {
   let move;
   initHoverInspector({
     on: (_event, fn) => (move = fn),
@@ -33,8 +33,16 @@ function hoverText(layers) {
     getLayer: (id) => (id in layers ? {} : undefined),
     queryRenderedFeatures: (_box, opts) => layers[opts.layers[0]] ?? []
   });
-  move({ point: { x: 10, y: 10 } });
+  return (x = 10) => move({ point: { x, y: 10 } });
+}
+
+function readoutText() {
   return el.hidden ? '' : el.innerHTML.replace(/<[^>]+>/g, '|');
+}
+
+function hoverText(layers) {
+  hoverOn(layers)();
+  return readoutText();
 }
 
 test('the default NADM fill names the drought category under the cursor', () => {
@@ -56,4 +64,45 @@ test('the Canadian Drought Monitor surface names its class code; a blank USDM DM
   const cdm = hoverText({ 'cdm-drought-fill': [{ properties: { dm: 1 } }, { properties: { dm: 3 } }, { properties: { dm: 9 } }] });
   assert.match(cdm, /Drought\|D3/);
   assert.doesNotMatch(hoverText({ 'usdm-frame-a-fill': [{ properties: { DM: '' } }] }), /Drought/);
+});
+
+test('Tribal hover retries a transient roster failure and redraws the current hit', async (t) => {
+  await import('../src/impact/context.ts');
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(console, 'warn', () => {});
+  let finishRetry;
+  const retry = new Promise((resolve) => { finishRetry = resolve; });
+  let requests = 0;
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    assert.match(url, /\/data\/tribal-roster\.json$/);
+    requests += 1;
+    if (requests === 1) throw new Error('Temporary failure');
+    return retry;
+  });
+  const move = hoverOn({ 'bia-reservations-fill': [{ properties: { LARNAME: 'Warm Springs' } }] });
+
+  move();
+  await new Promise(setImmediate);
+  assert.equal(requests, 1);
+  assert.match(readoutText(), /Tribal land\|Warm Springs/);
+  move(11);
+  move(12);
+  await new Promise(setImmediate);
+  assert.equal(requests, 1, 'pointer moves during the cooldown do not retry');
+
+  now += 10_000;
+  move(13);
+  await new Promise(setImmediate);
+  move(14);
+  move(15);
+  await new Promise(setImmediate);
+  assert.equal(requests, 2, 'the new pointer positions share the in-flight retry');
+
+  const fullName = 'Confederated Tribes of the Warm Springs Reservation of Oregon';
+  finishRetry(Response.json({
+    areas: [{ larName: 'Warm Springs', displayName: fullName, provenance: 'safe-match' }]
+  }));
+  await new Promise(setImmediate);
+  assert.ok(readoutText().includes(`Tribal land|${fullName}`));
 });

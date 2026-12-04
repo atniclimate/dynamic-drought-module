@@ -6,11 +6,9 @@ import { gotoApp, waitForLayerSettled } from './helpers';
  * U-UX-FIX-1 DEF-5: the search fit pads only for a panel that will
  * actually render.
  *
- * Owner 2026-11-13: a search pick opens the briefing on every shell, and
- * the briefing now covers the map as a studio does, so the fit pads every
- * side alike and "Back to map" reveals Washington centred, still selected.
- * The history below is the original fault, and the probe is its own again:
- * 90% of the map width, read after Back to map.
+ * A desktop search selects Washington and leaves its briefing behind the
+ * Impact Brief button. A probe at 90% of the map width checks that the fit
+ * used the visible map.
  *
  * The proven cause (2026-07-24 reproduction): briefingCameraPadding() in
  * src/state/deep-link.ts unconditionally reserved the desktop right
@@ -59,7 +57,7 @@ async function stateUnderProbe(page: Page, fx: number, fy: number): Promise<stri
 test.describe('DEF-5 the search fit frames the place for the map the briefing returns to (desktop)', () => {
   test.use({ viewport: { width: 1440, height: 900 } });
 
-  // The title is the sleep inventory's key (tests/sleep-inventory.test.mjs); the case now reads after Back to map.
+  // The title is the sleep inventory's key (tests/sleep-inventory.test.mjs).
   test('selecting Washington frames the state in the map left of the open briefing', async ({
     page
   }) => {
@@ -68,8 +66,7 @@ test.describe('DEF-5 the search fit frames the place for the map the briefing re
     // so the default-on states layer must be painted and queryable.
     await waitForLayerSettled(page, 'states');
 
-    // Select Washington through the shared search: the pick opens its
-    // briefing over the map (owner 2026-11-13).
+    // Select Washington through the shared desktop search.
     await page.locator('#catalog-search [data-ddm-search]').fill('washington');
     await page
       .locator('#catalog-search [data-search-group="place"] [data-search-kind="place"]', {
@@ -79,13 +76,7 @@ test.describe('DEF-5 the search fit frames the place for the map the briefing re
       .click();
     await expect(page.locator('#app')).toHaveAttribute('data-place-selected', '');
 
-    // PREMISE PIN: this path opens the impact panel; its "Back to map"
-    // keeps the place selected and shows the map the fit framed.
-    const panel = page.locator('#impact-panel.open');
-    await expect(panel).toBeVisible();
-    await panel.locator('.impact-panel-close').click();
     await expect(page.locator('#impact-panel')).toBeHidden();
-    await expect(page.locator('#app')).toHaveAttribute('data-place-selected', '');
     const fx = 0.9;
 
     // Let the fit's fly settle: the probe must read a STABLE state, not a

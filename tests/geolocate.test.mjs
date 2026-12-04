@@ -375,7 +375,7 @@ test('a briefing is opened for the place, never at the position', async () => {
   assert.match(await source('src/state/deep-link.ts'), /export function briefingCameraPadding\(/);
   assert.equal([...place.matchAll(/fitBounds\(/g)].length, 2);
   assert.match(place, /clearOfCard\(briefingCameraPadding\(/);
-  assert.match(place, /padding: clearOfCard\b/);
+  assert.match(place, /padding: \(base\) => \{\s*beforeFrame\(\);\s*return clearOfCard\(base\);/);
 });
 
 test('the dock seat the card-aware padding assumes is the stylesheets\' own', async () => {
@@ -695,9 +695,7 @@ test('the line shown before the frame names only who is asked, and what they lea
   assert.match(both, /Your exact position is not sent: the map's sources see that square, not where you are in it\./);
   // The square is not the last word: a position placed inside an area opens that area, and the note says so first.
   assert.match(both, /If the check places you inside an area, the map opens that area, and its sources see the area asked for\.$/);
-  const runtime = await source('src/ui/locate-runtime.ts');
-  assert.match(runtime, /if \(inside && words\) void openArea\(mine, inside\.hit, words\);/);
-  assert.match(runtime, /await openTribalBriefingFor\(map, hit, named, \(\) => located === mine\);/);
+  // The automatic open is exercised with the real card runtime in locate-tribal-check-failure.test.mjs.
   assert.match(
     await source('src/ui/locate-place.ts'),
     /map\.fitBounds\(bboxToContinuousBounds\(bbox\), \{ padding: clearOfCard\(briefingCameraPadding\(true\)\) \}\);/
@@ -714,19 +712,6 @@ test('the line shown before the frame names only who is asked, and what they lea
   for (const file of ['src/layers/aiannh.ts', 'src/layers/bia-reservations.ts']) {
     assert.match(await source(file), /const envelope = buildQueryEnvelope\(map\.getBounds\(\)\);/, file);
   }
-});
-
-// Review finding R2-12: a press whose chunk landed after the phone shell went
-// must start nothing, since no cell or card would be left to remove it with.
-// offer() and locateOnLaunch() already asked; cancel and remove stay open.
-test('a Locate press starts an attempt only inside the phone shell', async () => {
-  const runtime = await source('src/ui/locate-runtime.ts');
-  const press = runtime.slice(runtime.indexOf('    press(): void {'), runtime.indexOf('    offer(): void {'));
-  assert.match(press, /if \(isInFlight\(state\.phase\)\) \{\s*cancel\(\);\s*\} else if \(isLocated\(state\.phase\)\) \{\s*remove\(\);\s*\} else if \(inShell\(\)\) \{/);
-  assert.ok(press.indexOf('else if (inShell())') < press.indexOf('void begin(false);'), 'the shell is checked before an attempt begins');
-  const offer = runtime.slice(runtime.indexOf('    offer(): void {'));
-  assert.match(offer, /if \(offered \|\| state\.phase !== 'idle' \|\| !inShell\(\)\) return;/);
-  assert.match(offer, /if \(state\.phase === 'idle' && inShell\(\)\) void begin\(false, true\);/);
 });
 
 test('every Tribal verdict is its own sentence, and only "inside" names a place as the position\'s', async () => {

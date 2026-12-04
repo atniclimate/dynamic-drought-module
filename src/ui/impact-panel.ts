@@ -70,6 +70,9 @@ export interface ImpactPanelShell {
 
 const UNAVAILABLE_NOTE =
   'The impact briefing is unavailable because its application module could not load.';
+const OUTLINE_UNAVAILABLE_NOTE =
+  'The impact briefing is unavailable because the complete boundary could not be retrieved.';
+type UnavailableNote = typeof UNAVAILABLE_NOTE | typeof OUTLINE_UNAVAILABLE_NOTE;
 
 const RUNTIME_LOADERS: readonly RuntimeLoader[] = [
   () => import('./impact-panel-runtime-primary'),
@@ -82,9 +85,11 @@ let nextRuntimeLoader = 0;
 let currentRuntimeToken: number | null = null;
 let openToken = 0;
 let briefingIntentSeq = 0;
+let lastBriefingOpenIntent = 0;
 let pendingOpen: PendingOpen | null = null;
 let unavailableOpen = false;
 let unavailableSelection: PlaceSelection | null = null;
+let areaFallbackCleanup: (() => void) | null = null;
 
 let shell: ImpactPanelShell | null = null;
 let shellOpener: HTMLElement | null = null;
@@ -474,7 +479,7 @@ function loadRuntime(): Promise<ImpactPanelRuntime> {
 
 /**
  * The four cells of one horizon, every one of them unavailable for the single
- * reason this presentation exists: the briefing module did not load.
+ * reason the briefing could not open.
  *
  * Built here rather than through `src/impact/matrix.ts` on purpose. This
  * facade is eager, and the matrix module carries the per-cell absence prose
@@ -484,7 +489,8 @@ function loadRuntime(): Promise<ImpactPanelRuntime> {
  * so a fifth hazard cannot be added to the model without this compiling.
  */
 function unavailableCells(
-  horizon: HorizonKey
+  horizon: HorizonKey,
+  note: UnavailableNote
 ): Record<HazardKey, HazardCell> {
   const cell = (hazard: HazardKey, label: string): HazardCell => ({
     hazard,
@@ -492,7 +498,7 @@ function unavailableCells(
     label,
     claims: [],
     status: 'unavailable',
-    note: UNAVAILABLE_NOTE
+    note
   });
   return {
     drought: cell('drought', 'Drought'),
@@ -509,41 +515,39 @@ function unavailableCells(
  * with a type-only import, which is why it can ride the eager entry when the
  * composer (`src/impact/briefing.ts`) and the matrix module must not.
  */
-function unavailableHorizon(key: HorizonKey): Horizon {
+function unavailableHorizon(key: HorizonKey, note: UnavailableNote): Horizon {
   const chrome = HORIZON_CHROME[key];
   return {
     key,
     title: chrome.title,
     subtitle: chrome.subtitle,
-    // Every cell says the one true thing about this briefing: the module that
-    // would fill it did not load. No cell is blank, and none of them inherits
-    // another hazard's state.
-    cells: unavailableCells(key),
+    cells: unavailableCells(key, note),
     claims: [],
     status: 'unavailable',
-    note: UNAVAILABLE_NOTE
+    note
   };
 }
 
 /**
- * Every declared briefing source, all unavailable for the one reason the
- * module could not load. Built from `BRIEFING_SOURCE_KEYS` rather than
+ * Every declared briefing source, all unavailable for the same reason. Built
+ * from `BRIEFING_SOURCE_KEYS` rather than
  * enumerated by hand (IB-20) so a newly declared source cannot silently miss
  * the module-failure presentation.
  */
-function unavailableSourceCells(): Record<
+function unavailableSourceCells(note: UnavailableNote): Record<
   BriefingSourceKey,
   SourceCapabilityCell
 > {
   const cells = {} as Record<BriefingSourceKey, SourceCapabilityCell>;
   for (const key of BRIEFING_SOURCE_KEYS) {
-    cells[key] = { state: 'unavailable', note: UNAVAILABLE_NOTE };
+    cells[key] = { state: 'unavailable', note };
   }
   return cells;
 }
 
 function unavailableBriefing(
-  context: BoundarySelectionContext
+  context: BoundarySelectionContext,
+  note: UnavailableNote
 ): ImpactBriefing {
   return {
     context,
@@ -552,44 +556,44 @@ function unavailableBriefing(
         key: 'unknown',
         country: 'unknown',
         basis: 'unknown',
-        note: UNAVAILABLE_NOTE
+        note
       },
-      droughtImpact: { enabled: false, note: UNAVAILABLE_NOTE },
-      sources: unavailableSourceCells()
+      droughtImpact: { enabled: false, note },
+      sources: unavailableSourceCells(note)
     },
     landTitle: context.title,
     landKind: 'Boundary briefing',
     landCaveat: '',
     landscape: {
       status: 'unavailable',
-      note: UNAVAILABLE_NOTE,
+      note,
       facts: [],
       sources: []
     },
     pointHeat: {
       status: 'error',
-      note: UNAVAILABLE_NOTE,
+      note,
       point: { ...context.lngLat },
       observation: {
         status: 'error',
-        note: UNAVAILABLE_NOTE,
+        note,
         metrics: []
       },
       grid: {
         status: 'error',
-        note: UNAVAILABLE_NOTE,
+        note,
         metrics: []
       }
     },
     heatSynthesis: {
       status: 'error',
       reads: [],
-      note: UNAVAILABLE_NOTE
+      note
     },
     horizons: {
-      current: unavailableHorizon('current'),
-      nearTerm: unavailableHorizon('nearTerm'),
-      longRange: unavailableHorizon('longRange')
+      current: unavailableHorizon('current', note),
+      nearTerm: unavailableHorizon('nearTerm', note),
+      longRange: unavailableHorizon('longRange', note)
     },
     resources: []
   };
@@ -597,6 +601,9 @@ function unavailableBriefing(
 
 function clearUnavailableState(keepSelection = false): void {
   unavailableOpen = false;
+  areaFallbackCleanup?.();
+  areaFallbackCleanup = null;
+  setMailActionEnabled(true);
   setSheetBriefing(null);
   if (
     !keepSelection &&
@@ -608,6 +615,23 @@ function clearUnavailableState(keepSelection = false): void {
   unavailableSelection = null;
 }
 
+/** Open the area's read-only window when its full briefing cannot be built. */
+export function openAreaImpactPanelFallback(
+  title: string,
+  opener: HTMLElement,
+  mountBody: (body: HTMLElement) => () => void
+): void {
+  closeImpactPanel();
+  const current = ensureImpactPanelShell();
+  current.title.textContent = title;
+  current.kind.textContent = 'Map area';
+  delete current.body.dataset['briefingView'];
+  setMailActionEnabled(false);
+  areaFallbackCleanup = mountBody(current.body);
+  unavailableOpen = true;
+  openImpactPanelShell(closeImpactPanel, opener);
+}
+
 /**
  * The briefing place's two-letter state postal code, or null when the place
  * is not a state. Gated on `context.kind` first (never inferred for a
@@ -617,7 +641,9 @@ function clearUnavailableState(keepSelection = false): void {
  * src/state/url.ts's `SelectParam`).
  */
 function briefingStateCode(context: BoundarySelectionContext): string | null {
-  if (context.kind !== 'state') return null;
+  // A region's own area rides on the State's kind and names itself with
+  // `kindLabel` (src/state/place-readings.ts): it is an area, not a State.
+  if (context.kind !== 'state' || context.kindLabel !== undefined) return null;
   return postalCodeFromProperties(context.properties) ?? context.containing.state;
 }
 
@@ -683,9 +709,17 @@ function rearmMailHref(): void {
   mail.href = buildMailHref(lastBriefingTitle, lastBriefingContext);
 }
 
+function activeBriefingOpener(): HTMLElement | null {
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement) || active === document.body) return null;
+  if (areaFallbackCleanup && shell?.panel.contains(active)) return shellOpener;
+  return active;
+}
+
 function renderUnavailable(
   context: BoundarySelectionContext,
-  opener: HTMLElement | null
+  opener: HTMLElement | null,
+  note: UnavailableNote = UNAVAILABLE_NOTE
 ): void {
   const current = ensureImpactPanelShell();
   current.title.textContent = context.title;
@@ -704,7 +738,7 @@ function renderUnavailable(
   current.body.innerHTML = `
     <section class="impact-capability-unavailable" aria-label="Drought impact unavailable">
       <h3 class="impact-section-title">Drought impact unavailable</h3>
-      <p class="impact-horizon-note">${UNAVAILABLE_NOTE}</p>
+      <p class="impact-horizon-note">${note}</p>
     </section>
     ${acknowledgements}
   `;
@@ -712,7 +746,7 @@ function renderUnavailable(
   unavailableOpen = true;
   unavailableSelection = { label: context.title, context };
   setPlaceSelection(unavailableSelection);
-  setSheetBriefing(unavailableBriefing(context));
+  setSheetBriefing(unavailableBriefing(context, note));
   openImpactPanelShell(closeImpactPanel, opener);
 }
 
@@ -721,11 +755,7 @@ function renderUnavailable(
  * open even while the lazy runtime is still loading.
  */
 export function openImpactPanel(context: BoundarySelectionContext): number {
-  const active =
-    document.activeElement instanceof HTMLElement &&
-    document.activeElement !== document.body
-      ? document.activeElement
-      : null;
+  const active = activeBriefingOpener();
   if (unavailableOpen) {
     clearUnavailableState();
     closeImpactPanelShell(false);
@@ -733,6 +763,7 @@ export function openImpactPanel(context: BoundarySelectionContext): number {
   finishPendingOpen();
 
   const intent = ++briefingIntentSeq;
+  lastBriefingOpenIntent = intent;
   const token = ++openToken;
 
   const needsStateEnrichment = context.containing.basis === 'none';
@@ -789,6 +820,54 @@ export function openImpactPanel(context: BoundarySelectionContext): number {
   return token;
 }
 
+export function needsBriefingOutline({ context }: PlaceSelection): boolean {
+  return context.kind !== 'watershed' && !context.placeGeometry && context.readAt === undefined;
+}
+
+export async function openClickedAreaBriefing(
+  { context }: PlaceSelection,
+  isActive: () => boolean,
+  onOpen?: () => void
+): Promise<void> {
+  const intent = nextBriefingIntent();
+  const stillPressed = (): boolean => isActive() && isCurrentBriefingIntent(intent);
+  let preparedContext: BoundarySelectionContext | null = null;
+  try {
+    const { resolvePlaceOutline } = await import('../state/place-readings');
+    if (!stillPressed()) return;
+    const outline = await resolvePlaceOutline(context);
+    if (!stillPressed()) return;
+    if (outline) {
+      const { buildBoundaryContext } = await import('../impact/context');
+      const { bbox, serviceBbox, bboxCrossesAntimeridian } = buildBoundaryContext(
+        context.kind,
+        context.properties,
+        outline,
+        context.lngLat,
+        context.title
+      );
+      if (bbox && serviceBbox) {
+        // Preserve the original click for point sources and use the published outline for area sources.
+        const { bboxCrossesAntimeridian: _tileCrossing, ...identity } = context;
+        preparedContext = {
+          ...identity,
+          bbox,
+          serviceBbox,
+          ...(bboxCrossesAntimeridian ? { bboxCrossesAntimeridian } : {}),
+          placeGeometry: outline
+        };
+      }
+    }
+  } catch (err) {
+    if (!stillPressed()) return;
+    console.warn('[impact-panel] Briefing outline could not be prepared.', err);
+  }
+  if (!stillPressed()) return;
+  if (preparedContext) openImpactPanel(preparedContext);
+  else openImpactPanelUnavailable(context, OUTLINE_UNAVAILABLE_NOTE);
+  onOpen?.();
+}
+
 // The phone sheet's at-hand door opens the briefing of a place that is
 // selected with none read yet (owner direction 2026-11-09 (sprint),
 // DR-pending). Registered here because this module imports the sheet's; the
@@ -802,15 +881,12 @@ setSheetBriefingCloser(() => {
   if (isImpactPanelShellOpen()) closeImpactPanel(true);
 });
 
-/** Report an unavailable briefing when a prerequisite lazy module failed. */
+/** Report an unavailable briefing when it cannot be prepared. */
 export function openImpactPanelUnavailable(
-  context: BoundarySelectionContext
+  context: BoundarySelectionContext,
+  note: UnavailableNote = UNAVAILABLE_NOTE
 ): number {
-  const active =
-    document.activeElement instanceof HTMLElement &&
-    document.activeElement !== document.body
-      ? document.activeElement
-      : null;
+  const active = activeBriefingOpener();
   if (unavailableOpen) {
     clearUnavailableState();
     closeImpactPanelShell(false);
@@ -819,7 +895,7 @@ export function openImpactPanelUnavailable(
   briefingIntentSeq++;
   const token = ++openToken;
   currentRuntimeToken = null;
-  renderUnavailable(context, active);
+  renderUnavailable(context, active, note);
   return token;
 }
 
@@ -917,12 +993,27 @@ export function nextBriefingIntent(): number {
   finishPendingOpen();
   // Given back now, not when the superseded open lands: that late null write would abort the newer opener's own fetch.
   releasePendingSelection();
+  return reserveBriefingIntent();
+}
+
+/** Claim the intent while a map response waits for its frame, without changing the selection. */
+export function reserveBriefingIntent(): number {
   return ++briefingIntentSeq;
 }
 
 /** Whether `intent` is still the newest briefing declaration. */
 export function isCurrentBriefingIntent(intent: number): boolean {
   return intent === briefingIntentSeq;
+}
+
+/** Capture the current intent without superseding it for a launch preference. */
+export function readBriefingIntent(): number {
+  return briefingIntentSeq;
+}
+
+/** Whether this open still owns the newest intent, even before the runtime paints it. */
+export function isLatestBriefingOpen(token: number): boolean {
+  return token === openToken && lastBriefingOpenIntent === briefingIntentSeq;
 }
 
 /** The briefing currently on screen, once the lazy runtime has opened it. */

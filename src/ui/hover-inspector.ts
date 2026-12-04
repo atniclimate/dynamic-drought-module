@@ -2,20 +2,21 @@
  * Hover inspector (UX-4): a what-is-under-my-cursor readout so a user can
  * compare places without clicking. As the pointer moves over the map, a small
  * fixed readout names what sits beneath it, drawn from whichever layers are
- * active: the state, the ecoregion, the drought category, and the river under
- * the cursor (the last folds in the river-name tooltip the Leaflet port
- * dropped).
+ * active: the Tribal land first, then the state, the ecoregion, the drought
+ * category, and the river under the cursor (the last folds in the river-name
+ * tooltip the Leaflet port dropped).
  *
  * Like the conditions strip, the inspector only reflects what is rendered: it
  * queries a layer only when that layer's fill or line is present, so it never
- * claims a reading a hidden layer would give. It fetches nothing.
+ * claims a reading a hidden layer would give. A Nation's name comes from the
+ * public roster shared with the drawn Tribal layers.
  *
  * Pointer-only by design: touch has no hover, so on a phone the readout simply
  * never shows and the click-to-open popup remains the tap affordance. The
  * readout has `pointer-events: none` so it never intercepts a map drag or click.
  *
  * `mousemove` fires rapidly, so updates are coalesced to one per animation
- * frame; each update is a few small box queries and is cheap.
+ * frame; each update is a few small box and point queries and is cheap.
  */
 
 import type * as maplibregl from 'maplibre-gl';
@@ -42,13 +43,34 @@ const USDM_FILLS = ['usdm-frame-a-fill', 'usdm-frame-b-fill'] as const;
 const NADM_FILL = 'nadm-drought-fill';
 const CDM_FILL = 'cdm-drought-fill';
 const HYDRO_LINE = 'hydrography';
+// The Tribal land fills, in the order a click already ranks them: BIA
+// Reservation Boundaries, Census Tribal Lands, then the deployer's own slot.
+// Over Tribal land the readout leads with the Nation; the State follows it and
+// never takes its place (owner 2026-12-03). Public boundaries, public names.
+// These fills are read at the pointer's own point, not the box below, so a
+// Nation is named only while the pointer is inside it.
+const TRIBAL_FILLS = [
+  ['bia-reservations-fill', 'bia-reservation'],
+  ['aiannh-fill', 'aiannh'],
+  ['tribal-lands-fill', 'tribal']
+] as const;
+type TribalFillKind = (typeof TRIBAL_FILLS)[number][1];
+/** The land-area name each source carries, used only until the title resolver has loaded. */
+const TRIBAL_AREA_FIELDS: Readonly<Record<TribalFillKind, readonly string[]>> = {
+  'bia-reservation': ['LARNAME', 'LARName', 'NAME', 'name'],
+  aiannh: ['NAME', 'BASENAME', 'name'],
+  tribal: ['LARName', 'LARNAME', 'NAME', 'name', 'TRIBE', 'RESERV_NAM']
+};
 
 /** Half-size of the query box in pixels. */
 const BOX = 3;
+const TRIBAL_NAMING_RETRY_MS = 5_000;
 
 interface InspectItem {
   readonly label: string;
   readonly value: string;
+  /** Extra class on the item's element, for an item whose text can run long. */
+  readonly className?: string;
 }
 
 function firstString(props: GeoJsonProperties, keys: readonly string[]): string | null {
@@ -68,12 +90,84 @@ function boxAround(point: maplibregl.Point): [maplibregl.PointLike, maplibregl.P
 }
 
 /**
- * Collect the readout items under the cursor from the active layers, in a
- * where-then-what reading order: state, place, ecoregion, drought, river.
+ * The name a click gives a Tribal land area: the Nation's gated full name
+ * (`resolveBoundaryTitle`, src/impact/context.ts), so the hover and the click
+ * name a Nation the same way. That module belongs to the briefing cluster and
+ * stays out of the eager entry, and the name map it reads is the public roster:
+ * both arrive asynchronously. `loadTribalNaming` imports the module on the first
+ * Tribal hit and waits for the roster loads the drawn BIA and Census layers
+ * started at activation. Until then, a hit shows the land-area name its source
+ * carries. If loading fails, a later Tribal hover can retry after a cooldown.
  */
-function collectItems(map: maplibregl.Map, point: maplibregl.Point): InspectItem[] {
+let tribalTitleOf: ((kind: TribalFillKind, props: GeoJsonProperties) => string) | null = null;
+let tribalNamingLoad: Promise<void> | null = null;
+let tribalNamingRetryAt = 0;
+
+function loadTribalNaming(onNamed: () => void): void {
+  if (tribalNamingLoad || Date.now() < tribalNamingRetryAt) return;
+  tribalNamingLoad = import('../impact/context')
+    .then(async (context) => {
+      await Promise.all([context.loadBiaNationNames(), context.loadCensusNationNames()]);
+      tribalTitleOf = context.resolveBoundaryTitle;
+    })
+    .then(() => {
+      tribalNamingLoad = null;
+      onNamed();
+    }, () => {
+      tribalNamingLoad = null;
+      tribalNamingRetryAt = Date.now() + TRIBAL_NAMING_RETRY_MS;
+    });
+}
+
+/**
+ * The item for the Nation under the pointer: the first fill, in `TRIBAL_FILLS`
+ * order, with a feature at the point that yields a meaningful name. A feature
+ * that gives only the resolver's stand-in for an unnamed area does not hide a
+ * lower-ranked one that has a Nation's name. A hit named from its source's own
+ * text, because the formal names have not loaded, calls `onNamed` once they have.
+ */
+function tribalItem(
+  map: maplibregl.Map,
+  point: maplibregl.Point,
+  onNamed: () => void
+): InspectItem | null {
+  const resolve = tribalTitleOf;
+  for (const [id, kind] of TRIBAL_FILLS) {
+    if (!map.getLayer(id)) continue;
+    for (const f of map.queryRenderedFeatures(point, { layers: [id] })) {
+      const props = f.properties ?? null;
+      let name: string | null;
+      if (resolve) {
+        // With no properties the resolver returns its stand-in for an unnamed area.
+        const title = resolve(kind, props);
+        name = title === resolve(kind, null) ? null : title;
+      } else {
+        name = firstString(props, TRIBAL_AREA_FIELDS[kind]);
+      }
+      if (!name) continue;
+      if (!resolve) loadTribalNaming(onNamed);
+      return { label: 'Tribal land', value: name, className: 'hover-item--tribal' };
+    }
+  }
+  return null;
+}
+
+/**
+ * Collect the readout items under the cursor from the active layers, in a
+ * where-then-what reading order: Tribal land, state, place, ecoregion,
+ * drought, river. `onNamed` is called if the Tribal item should be redrawn
+ * because the Nation's formal name has since loaded.
+ */
+function collectItems(
+  map: maplibregl.Map,
+  point: maplibregl.Point,
+  onNamed: () => void
+): InspectItem[] {
   const box = boxAround(point);
   const items: InspectItem[] = [];
+
+  const tribal = tribalItem(map, point, onNamed);
+  if (tribal) items.push(tribal);
 
   if (map.getLayer(STATE_FILL)) {
     const f = map.queryRenderedFeatures(box, { layers: [STATE_FILL] })[0];
@@ -159,7 +253,7 @@ function render(el: HTMLElement, items: InspectItem[]): void {
   el.innerHTML = items
     .map(
       (it) =>
-        `<span class="hover-item"><span class="hover-label">${escapeHtml(it.label)}</span>${escapeHtml(it.value)}</span>`
+        `<span class="hover-item${it.className ? ` ${it.className}` : ''}"><span class="hover-label">${escapeHtml(it.label)}</span>${escapeHtml(it.value)}</span>`
     )
     .join('');
   el.hidden = false;
@@ -176,10 +270,14 @@ export function initHoverInspector(map: maplibregl.Map): void {
   let pending: maplibregl.Point | null = null;
   let scheduled = false;
 
+  // A roster response redraws the current pointer position if it still shows.
+  const refresh = (): void => {
+    if (pending && !pillShowing()) render(el, collectItems(map, pending, refresh));
+  };
+
   const flush = (): void => {
     scheduled = false;
-    if (!pending || pillShowing()) return;
-    render(el, collectItems(map, pending));
+    refresh();
   };
 
   map.on('mousemove', (e) => {
@@ -203,8 +301,8 @@ export function initHoverInspector(map: maplibregl.Map): void {
       if (pillShowing()) {
         el.hidden = true;
         el.innerHTML = '';
-      } else if (pending) {
-        render(el, collectItems(map, pending));
+      } else {
+        refresh();
       }
     });
     pillObserver.observe(pill, { attributes: true, attributeFilter: ['hidden'] });

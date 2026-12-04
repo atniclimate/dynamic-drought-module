@@ -1,5 +1,5 @@
 import { expect, test, type Page } from './offline-test';
-import type { FeatureCollection, MultiPolygon, Polygon } from 'geojson';
+import type { FeatureCollection, Polygon } from 'geojson';
 
 import { caveatFor } from '../src/impact/context';
 import { gotoApp, search, stubUsdmBriefingReads } from './helpers';
@@ -35,20 +35,18 @@ function rectangle(
   };
 }
 
-// A collinear (zero-area) part is skipped since the engine moved to
-// polygon-clipping; only a non-finite coordinate still rejects the shape.
-function mixedValidityGeometry(valid: Polygon): MultiPolygon {
+// The crossing ring passes the shared source's structural check and has a
+// representative interior point, but its signed area cancels in the overlap engine.
+function selfCrossingGeometry(): Polygon {
   return {
-    type: 'MultiPolygon',
-    coordinates: [
-      valid.coordinates,
-      [[
-        [-120, 46],
-        [-119, Number.NaN],
-        [-118, 47],
-        [-120, 46]
-      ]]
-    ]
+    type: 'Polygon',
+    coordinates: [[
+      [-122, 46],
+      [-121, 47],
+      [-122, 47],
+      [-121, 46],
+      [-122, 46]
+    ]]
   };
 }
 
@@ -362,8 +360,8 @@ test.describe('PS-BRIEF PLACE studio rendering', () => {
     // The Watersheds group: a search lists every place type (visual uniformity D11), and "Yakima" also names two ecoregions.
     await page.locator('#place-list-panel [data-place-group="watershed"] .place-studio-option').click();
 
-    await expect(page.locator('#place-capability-briefable')).toContainText('available');
-    await expect(page.locator('#place-capability-overlap-computable')).toContainText(
+    await expect(page.locator('#place-capability-briefable > span')).toHaveText('available');
+    await expect(page.locator('#place-capability-overlap-computable > span')).toHaveText(
       'available'
     );
 
@@ -389,7 +387,7 @@ test.describe('PS-BRIEF PLACE studio rendering', () => {
         STATE_COLLECTION.features[0]!,
         {
           ...STATE_COLLECTION.features[1]!,
-          geometry: mixedValidityGeometry(rectangle(-122, 46, -121, 47))
+          geometry: selfCrossingGeometry()
         }
       ]
     };
@@ -427,7 +425,7 @@ test.describe('PS-BRIEF PLACE studio rendering', () => {
       features: [
         {
           ...STATE_COLLECTION.features[0]!,
-          geometry: mixedValidityGeometry(rectangle(-123, 45, -117, 49))
+          geometry: selfCrossingGeometry()
         },
         STATE_COLLECTION.features[1]!
       ]

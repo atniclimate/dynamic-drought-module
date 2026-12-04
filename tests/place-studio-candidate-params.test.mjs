@@ -202,18 +202,27 @@ test('Back to map unlights the studio place unless a briefing follows, and a Nat
  * nothing unlights the place it lit, unless a newer place now owns the light.
  * Red on f27a23c: a failed chase left the place lit with nothing open.
  */
-test('a Back to map chase that ends without a briefing unlights the studio place, but not a newer one', async () => {
+test('a pending Back to map briefing respects newer selections and emphasis', async () => {
   const log = [];
   let typed = { kind: 'tribe', id: 'a' };
   let resolveResult = () => Promise.reject(new Error('offline'));
   let lit = [];
-  const chase = new Function(
+  const panelSource = readFileSync(new URL('../src/ui/impact-panel.ts', import.meta.url), 'utf8');
+  const intentBody = (name) => {
+    const found = panelSource.match(new RegExp(`^export function ${name}\\([\\s\\S]*?^}`, 'm'))?.[0];
+    assert.ok(found, `${name} is still an impact panel function`);
+    return stripTypeScriptTypes(found.replace(/^export /, ''));
+  };
+  const { chase, reserveBriefingIntent } = new Function(
     'getTypedPlace',
     'resolvePlaceSelection',
     'openReturnBriefing',
     'clearStudioEmphasis',
     'getEmphasisTargets',
-    `${body('placeStillCurrent')}\n${body('chaseBriefingOnReturn')}\nreturn chaseBriefingOnReturn;`
+    'let briefingIntentSeq = 0;\n' +
+      `${intentBody('reserveBriefingIntent')}\n${intentBody('isCurrentBriefingIntent')}\n` +
+      `${body('placeStillCurrent')}\n${body('chaseBriefingOnReturn')}\n` +
+      'return { chase: chaseBriefingOnReturn, reserveBriefingIntent };'
   )(
     () => typed,
     () => resolveResult(),
@@ -255,6 +264,30 @@ test('a Back to map chase that ends without a briefing unlights the studio place
   lit = [{ source: 'bia', id: 7 }];
   await settle();
   assert.deepEqual(log.splice(0), [], 'a newer map emphasis keeps its light');
+
+  // Search declares its intent before updating typed state, and a Tribal map
+  // pick can open a briefing while typed state still points at the Studio row.
+  for (const result of [{ context: {}, geometry: {} }, null]) {
+    const pending = Promise.withResolvers();
+    chase(entry, pending.promise)();
+    reserveBriefingIntent();
+    pending.resolve(result);
+    await settle();
+    assert.deepEqual(log.splice(0), [], 'a newer briefing intent keeps its briefing and emphasis');
+  }
+
+  const aborted = Promise.withResolvers();
+  let retries = 0;
+  resolveResult = async () => {
+    retries++;
+    return null;
+  };
+  chase(entry, aborted.promise)();
+  reserveBriefingIntent();
+  aborted.reject(new Error('aborted'));
+  await settle();
+  assert.equal(retries, 0, 'a superseded chase does not retry an aborted resolution');
+  assert.deepEqual(log, []);
 });
 
 test('Tribe candidates and the shared envelope builder stay at full resolution', () => {

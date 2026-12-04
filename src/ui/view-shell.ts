@@ -38,7 +38,8 @@ import {
 import type { PlaceSelection } from '../state/place-selection';
 import { getViewMode, onViewModeChange, setViewMode } from '../state/view-mode';
 import type { ViewMode } from '../state/view-mode';
-import { closeImpactPanel, openImpactPanel } from './impact-panel';
+import { closeImpactPanel, isImpactPanelShellOpen, openImpactPanel } from './impact-panel';
+import { desktopPanelShowing } from './desktop-shell';
 import { loadSearchController } from './search-chunk';
 import { createChunkLoader } from '../util/chunk-retry';
 import { prefersReducedMotion } from '../util/motion';
@@ -367,10 +368,17 @@ function updateModeSwitch(mode: ViewMode): void {
  * (the unsolicited half of the old behavior) is retired, and no
  * briefing is fabricated for an empty state (the surviving half of
  * D-0.7.0-006).
+ *
+ * On the desktop panel a place is selected first and the IMPACT BRIEF
+ * button is the door (owner 2026-12-03), so a place that is only selected
+ * (picked on the map or by search, or kept lit after "Back to map") opens
+ * nothing here; only a briefing that is already open is reopened.
  */
 function reopenSelectedPlace(): void {
   const place = getPlaceSelection();
-  if (place) openImpactPanel(place.context);
+  if (!place) return;
+  if (desktopPanelShowing() && !isImpactPanelShellOpen()) return;
+  openImpactPanel(place.context);
 }
 
 /**
@@ -378,8 +386,9 @@ function reopenSelectedPlace(): void {
  * subscribers apply the classes, re-sync the URL, and mount the island
  * if needed) and swaps the briefing panel to match the door: console is
  * the map, so the panel closes; Brief reopens the persisting explicit
- * selection if one is current and otherwise stays closed (D-0.7.0-041:
- * never an unsolicited briefing).
+ * selection if one is current (off the desktop panel; see
+ * reopenSelectedPlace) and otherwise stays closed (D-0.7.0-041: never an
+ * unsolicited briefing).
  */
 function switchMode(mode: ViewMode): void {
   if (mode === getViewMode()) return;
@@ -484,9 +493,12 @@ function syncBriefingTitle(): void {
  * Reflect the existing place-selection store into the Brief display: the
  * chosen place's name, announced through a visually hidden live region and
  * nothing more. The name is drawn on its one briefing door, the region row's
- * (#region-briefing-btn, src/ui/sidebar.ts), in Brief and Console alike; the
- * card and the sentence that repeated it left the display (visual uniformity
- * wave 1, D6 and repair R2). Presentation only: the store, report opener, and URL behavior
+ * (#region-briefing-btn, src/ui/sidebar.ts), in Brief and Console alike: as
+ * "Open briefing" and the name on a phone, in an embed or with the panel
+ * collapsed, and in the button's accessible name on the desktop panel, where
+ * the button reads IMPACT BRIEF (src/ui/brief-indicators.ts). The card and the
+ * sentence that repeated it left the display (visual uniformity wave 1, D6 and
+ * repair R2). Presentation only: the store, report opener, and URL behavior
  * remain the single authorities, and nothing shows before an explicit
  * selection exists.
  */
@@ -619,7 +631,9 @@ function mountBriefSearch(map: maplibregl.Map): void {
   if (!container) return;
   void loadSearchController()
     .then(({ mountSearchInto }) => {
-      mountSearchInto(map, container);
+      // On the desktop shell the results open to the side, over the map; the
+      // flyout answers null everywhere else and the list stays under the box.
+      mountSearchInto(map, container, { flyout: true });
     })
     .catch((err: unknown) => {
       console.error('[view-shell] Brief-head search mount failed:', err);

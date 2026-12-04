@@ -150,8 +150,8 @@ test.describe('PS-WATER provider and studio wiring', () => {
     await expect(
       page.locator('#place-brief-narrative .place-studio-selection-kind')
     ).toHaveText('Watershed (USGS Watershed Boundary Dataset)');
-    await expect(page.locator('#place-capability-briefable')).toContainText('available');
-    await expect(page.locator('#place-capability-overlap-computable')).toContainText(
+    await expect(page.locator('#place-capability-briefable > span')).toHaveText('available');
+    await expect(page.locator('#place-capability-overlap-computable > span')).toHaveText(
       'available'
     );
 

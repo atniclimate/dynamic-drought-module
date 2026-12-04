@@ -920,7 +920,7 @@ test('whenQuiescent rejects a budget that is not a positive finite number', asyn
 test('a normal select boot stays booting until its deep link finishes after the shared fetch', async () => {
   const main = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
   const prepare = main.match(/function prepareStudioAwareDeepLink\([\s\S]*?\n\}/)?.[0];
-  const arm = main.match(/  let deepLink: Promise<void>[\s\S]*?  armBootIdle\(deepLink\);/)?.[0];
+  const arm = main.match(/  armBootIdle\(startStudioAwareDeepLink\?\.\(\) \?\? Promise\.resolve\(\)\);/)?.[0];
   assert.ok(prepare && arm, 'run the actual boot helper and its arming call');
   let finishDeepLink;
   const held = new Promise((resolve) => { finishDeepLink = resolve; });
@@ -930,7 +930,7 @@ test('a normal select boot stays booting until its deep link finishes after the 
     studioOwnsScreen: () => false,
     onStudioRouteChange: () => () => {},
     onTypedPlaceChange: () => () => {},
-    getStudioRoute: () => null,
+    nextBriefingIntent: () => 1,
     parseSelectParam: () => null,
     armBootIdle: bootIdle.armBootIdle,
     map: {},

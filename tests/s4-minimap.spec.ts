@@ -229,9 +229,9 @@ test.describe('S4b minimap', () => {
     // follow the inline minimap and retain the detailed legacy cameras.
     await expect(page.locator('#shell-region-host > #panel-region')).toBeVisible();
     await expect(
-      page.locator('.shell-minimap-popover-wrap + #shell-region-host'),
+      page.locator('.shell-minimap-popover-wrap + #shell-refine-host'),
     ).toHaveCount(1);
-    await expect(page.locator('#shell-region-host + #shell-refine-host')).toHaveCount(1);
+    await expect(page.locator('#shell-refine-host + #shell-region-host')).toHaveCount(1);
     await expect(page.locator('#region-select')).toHaveValue('region:washington_state');
     // Overview, Ocean views (moved off the card 2026-10-13), Detailed regions.
     await expect(page.locator('#region-select optgroup')).toHaveCount(3);
@@ -381,7 +381,7 @@ test.describe('S4b minimap', () => {
       /^Framings are unshaded in this display\./,
     );
     await expect(pacific).toHaveAttribute('aria-label', /Framings are unshaded/);
-    await expect(pacific).toHaveAttribute('aria-label', /Relative Oceanic Nino Index/);
+    await expect(pacific).toHaveAttribute('aria-label', /Relative Oceanic Niño Index/);
     await expect(pacific).not.toHaveAttribute('aria-label', /Drought Monitor/);
     expect(
       await minimap.locator('.shell-minimap-canvas').getAttribute('data-minimap-status'),
@@ -1210,5 +1210,7 @@ test.describe('the wildfire minimap counts BC Wildfire Service beside NIFC', () 
     await expect(pacific).toHaveAttribute('aria-label', /Current mapped NIFC or BC Wildfire Service wildfire perimeters intersect this authored framing/);
     await expect(pacific).not.toHaveAttribute('aria-label', NUMBERED_FIRES);
     await expect(pacific).not.toHaveAttribute('aria-label', /counted as one fire area|counted on its own/);
+    const fireRows = page.locator('#region-indicators .brief-row--fire');
+    await expect(fireRows).toHaveText(['Border 2 / Fire Number V10885']);
   });
 });

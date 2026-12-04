@@ -35,6 +35,7 @@ const S = (globalThis.__sfp = {
   emphasis: [],
   held: [],
   opened: [],
+  briefed: [],
   openOpts: [],
   toasts: [],
   closeListeners: [],
@@ -63,7 +64,7 @@ const STUBS = {
     // The real headquarters-town context: the test below pins what that row's click carries.
     ` const STATE_LABEL = { OK: "Oklahoma" }; ${shippedContext('headquartersNote')} ${shippedContext('buildHeadquartersContext')}`,
   '../util/bbox':
-    'export const bboxCenter = () => ({ lng: 0, lat: 0 }); export const bboxToContinuousBounds = (b) => b;',
+    'export const bboxToContinuousBounds = (b) => b;',
   '../util/antimeridian': 'export const geometryBboxAcrossAntimeridian = () => [0, 0, 1, 1];',
   '../state/deep-link':
     'export const openStateBriefing = async (_m, code, opts) => { globalThis.__sfp.opened.push(code); globalThis.__sfp.openOpts.push(opts); };' +
@@ -81,14 +82,16 @@ const STUBS = {
   './layer-toggle-command': 'export const requestLayerOn = (key) => globalThis.__sfp.layersOn.push(key);',
   './impact-panel':
     'let n = 0; export const nextBriefingIntent = () => ++n;' +
-    ' export const isCurrentBriefingIntent = (i) => i === n; export const openImpactPanel = () => {};' +
+    ' export const isCurrentBriefingIntent = (i) => i === n;' +
+    ' export const openImpactPanel = (context) => globalThis.__sfp.briefed.push(context);' +
     ' export const onImpactPanelClose = (fn) => globalThis.__sfp.closeListeners.push(fn);',
   './overlay': 'export const showToast = (t) => globalThis.__sfp.toasts.push(t);',
-  './island/search': 'export const Search = () => null;'
+  './island/search': 'export const Search = () => null;',
+  './desktop-shell': 'export const desktopPanelShowing = () => globalThis.__sfp.desktop === true;'
 };
 const HELD_PIP =
-  'await new Promise((release) => globalThis.__sfp.held.push(release));' +
-  ' export const representativePoint = () => ({ lng: 0.5, lat: 0.5 });';
+  'await new Promise((resolve, reject) => globalThis.__sfp.held.push((error) => error ? reject(error) : resolve()));' +
+  ` export { representativePoint, pointInPolygonGeometry } from ${JSON.stringify(new URL('../src/util/point-in-polygon.ts', import.meta.url).href)};`;
 const dataUrl = (src) => `data:text/javascript,${encodeURIComponent(src)}`;
 
 registerHooks({
@@ -208,6 +211,43 @@ test('a locate still current after the lazy import commits its selection and hig
   assert.deepEqual(S.emphasis, [0], 'the prior lit place is cleared before the highlight');
 });
 
+async function assertTribalPointFailure(t, geometry, loadError) {
+  answers.set(LAR_URL, () => json({
+    ...fc,
+    features: [{ ...fc.features[0], geometry }]
+  }));
+  const selectedBefore = S.selections.length;
+  const highlightedBefore = S.highlights.length;
+  const briefedBefore = S.briefed.length;
+  const layersBefore = S.layersOn.length;
+  const toastsBefore = S.toasts.length;
+  const heldBefore = S.held.length;
+  const fitBounds = t.mock.fn();
+  const warn = t.mock.method(console, 'warn', () => {});
+  buildSearchWiring({ ...map, fitBounds }).onSelect(tribalItem);
+  await waitFor(() => S.held.length > heldBefore);
+  S.held.at(-1)(loadError);
+  await waitFor(() => S.toasts.length > toastsBefore);
+  assert.deepEqual(S.toasts.slice(toastsBefore), ['Could not select this Tribal land area. Try again in a moment.']);
+  assert.equal(S.selections.length, selectedBefore);
+  assert.equal(S.highlights.length, highlightedBefore);
+  assert.equal(S.briefed.length, briefedBefore);
+  assert.equal(S.layersOn.length, layersBefore);
+  assert.equal(fitBounds.mock.callCount(), 0);
+  return warn.mock.calls[0].arguments[1];
+}
+
+test('a failed Tribal point helper leaves the map and selection as they were', async (t) => {
+  const error = new Error('point helper chunk failed');
+  assert.equal(await assertTribalPointFailure(t, fc.features[0].geometry, error), error);
+});
+
+test('a Tribal area with bounds but no interior leaves the map and selection as they were', async (t) => {
+  const geometry = { type: 'Polygon', coordinates: [[[0, 0], [0.5, 0.5], [1, 1], [0, 0]]] };
+  const error = await assertTribalPointFailure(t, geometry);
+  assert.equal(error.message, 'No interior point in the Tribal land area boundary.');
+});
+
 test('a city chosen during the lazy import wins: the earlier locate commits nothing', async () => {
   answers.set(LAR_URL, () => json(fc));
   S.selections.length = 0;
@@ -281,7 +321,35 @@ test('a city pick opens its State briefing as any State pick does, reading the S
   await waitFor(() => S.opened.length === 1);
   const opts = S.openOpts.at(-1);
   assert.equal(opts.fit, false, 'the camera stays on the city');
+  assert.equal(opts.open, true, 'a shell without the desktop panel opens the briefing');
   assert.ok(!('area' in opts), 'no point-only read: the State opener takes the outline');
+});
+
+test('a desktop city pick selects the containing State for the Impact Brief', async (t) => {
+  S.desktop = true;
+  t.after(() => { delete S.desktop; });
+  await pickSeattle(() => json(stateBox(-123, 'WA')));
+  await waitFor(() => S.opened.length === 1);
+  assert.deepEqual(S.opened, ['WA']);
+  assert.equal(S.openOpts.at(-1).open, false);
+});
+
+test('State and city search use the shell showing when the State opener commits', async (t) => {
+  t.after(() => { delete S.desktop; });
+
+  S.desktop = false;
+  wiring.onSelect({ kind: 'place', id: 'WA', label: 'Washington', haystack: 'washington' });
+  const stateOptions = S.openOpts.at(-1);
+  S.desktop = true;
+  assert.equal(stateOptions.fit, true);
+  assert.equal(stateOptions.open, false);
+
+  await pickSeattle(() => json(stateBox(-123, 'WA')));
+  await waitFor(() => S.opened.length === 1);
+  const cityOptions = S.openOpts.at(-1);
+  S.desktop = false;
+  assert.equal(cityOptions.fit, false);
+  assert.equal(cityOptions.open, true);
 });
 
 test('a city pick whose bundled State read fails shows the failure message, and the next pick retries', async () => {
@@ -583,6 +651,8 @@ const H = (globalThis.__sh = { slots: [], i: 0 });
 const SEARCH_STUBS = {
   'preact/hooks':
     'const H = globalThis.__sh;' +
+    // This harness renders result state without mounting the DOM.
+    ' export const useEffect = () => {}; export const useLayoutEffect = () => {};' +
     ' export function useState(init) { const i = H.i++; if (!(i in H.slots)) H.slots[i] = init;' +
     ' return [H.slots[i], (v) => { H.slots[i] = typeof v === "function" ? v(H.slots[i]) : v; }]; }' +
     ' export function useRef(init) { const i = H.i++; if (!(i in H.slots)) H.slots[i] = { current: init }; return H.slots[i]; }',

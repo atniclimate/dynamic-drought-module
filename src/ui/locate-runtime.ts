@@ -59,6 +59,7 @@ import type { LaunchPreference } from '../state/locate-preference';
 import { registry } from '../state/registry';
 import { requireStylesheetMark } from '../util/chunk-stylesheets';
 import { prefersReducedMotion } from '../util/motion';
+import { isCurrentBriefingIntent, isLatestBriefingOpen, nextBriefingIntent } from './impact-panel';
 import { createLocateCard } from './locate-card';
 import type { CardAction, CardBlock, CardView } from './locate-card';
 import type { LocateApi } from './locate-control';
@@ -81,6 +82,8 @@ import { activateTribalNationsGroup } from './tribal-nations-action';
 const BUSY_REVEAL_MS = 250;
 /** How long the permission reading may take before the attempt goes on without it. */
 const PERMISSION_READ_MS = 800;
+const TRIBAL_BRIEFING_UNAVAILABLE = 'The Tribal lands briefing could not be opened.';
+const STATE_BRIEFING_UNAVAILABLE = 'The state briefing could not be opened.';
 
 /** What an accepted position has led to. Dropped whole when the position is. */
 interface Located {
@@ -91,6 +94,8 @@ interface Located {
   tribal: 'idle' | 'running' | 'failed' | TribalCheck;
   /** The area a check placed the position in, as a click on it would title it. */
   place: TribalPlaceWords | null;
+  areaUnavailable: boolean;
+  stateUnavailable: boolean;
   /** The card's body is unfolded. */
   open: boolean;
   /** Aborts this position's reads when it is dropped. */
@@ -108,6 +113,7 @@ export function createLocate(map: maplibregl.Map, button: HTMLButtonElement, sta
 
   let state: LocateState = IDLE_STATE;
   let attempts = 0;
+  let acquisitionIntent = 0;
   let watchId: number | null = null;
   let permissionStatus: PermissionStatus | null = null;
   let deadlineTimer = 0;
@@ -191,9 +197,10 @@ export function createLocate(map: maplibregl.Map, button: HTMLButtonElement, sta
     permissionStatus = null;
   };
 
-  const begin = async (retry: boolean, launch = false): Promise<void> => {
+  const begin = async (retry: boolean, launch = false, intent = nextBriefingIntent()): Promise<void> => {
     attempts += 1;
     const attempt = attempts;
+    acquisitionIntent = intent;
     stopAcquiring();
     fromLaunch = launch;
     offered = false;
@@ -314,6 +321,8 @@ export function createLocate(map: maplibregl.Map, button: HTMLButtonElement, sta
       finding: undefined,
       tribal: 'idle',
       place: null,
+      areaUnavailable: false,
+      stateUnavailable: false,
       open: true,
       work: new AbortController(),
       check: null
@@ -328,11 +337,11 @@ export function createLocate(map: maplibregl.Map, button: HTMLButtonElement, sta
     offRegistry = registry.on('change', () => {
       if (located === mine && mine.tribal === 'idle') render();
     });
-    nameThePlace(mine);
+    nameThePlace(mine, acquisitionIntent, fromLaunch);
   }
 
   /** Read the bundled outlines and say what they support. */
-  function nameThePlace(mine: Located): void {
+  function nameThePlace(mine: Located, intent: number, launch = false): void {
     mine.finding = undefined;
     void resolveStates(mine.fix, mine.work.signal).then((finding) => {
       if (located !== mine) return;
@@ -341,8 +350,9 @@ export function createLocate(map: maplibregl.Map, button: HTMLButtonElement, sta
       say(`${copy.title}. ${accuracyLine(mine.fix)} ${copy.qualifier}`.trim());
       const only = copy.certain ? copy.states[0] : undefined;
       render();
+      if (!isCurrentBriefingIntent(intent)) return;
       focusAnswer();
-      if (only) openState(mine, only);
+      if (only) openState(mine, only, intent, launch);
     });
   }
 
@@ -357,37 +367,77 @@ export function createLocate(map: maplibregl.Map, button: HTMLButtonElement, sta
     render();
   }
 
-  function openState(mine: Located, place: StateRef): void {
-    // The briefing answers in the window: the card folds to its two lines, under it.
-    mine.open = false;
-    render();
-    void openStateBriefingFor(map, place, () => located === mine).then(() => {
+  function openState(mine: Located, place: StateRef, intent: number, launch = false): void {
+    const current = (): boolean => located === mine && isCurrentBriefingIntent(intent);
+    if (!current()) return;
+    let reopen = false;
+    const unavailable = (): void => {
+      if (!current()) return;
+      mine.stateUnavailable = true;
+      if (reopen) mine.open = true;
+      render();
+      say(STATE_BRIEFING_UNAVAILABLE);
+    };
+    // Fold the card before measuring the frame for a briefing that is about to open.
+    void openStateBriefingFor(map, place, current, () => {
+      reopen = mine.open;
+      mine.stateUnavailable = false;
+      setOpen(mine, false);
+    }).then((token) => {
+      if (token === undefined) {
+        unavailable();
+        return;
+      }
       // A launch has no gesture to earn the sheet's rise; the stored opt-in
       // is the ask. The sheet rises once the camera has framed the place.
-      if (!fromLaunch || !isSheetActive()) return;
+      if (!launch || !isSheetActive() || !isLatestBriefingOpen(token)) return;
       const raise = (): void => {
-        if (located === mine && getSheetDetent() === 'closed') setSheetDetent('full');
+        if (located === mine && isLatestBriefingOpen(token) && getSheetDetent() === 'closed') setSheetDetent('full');
       };
       if (map.isMoving()) map.once('moveend', raise);
       else raise();
-    });
+    }, unavailable);
   }
 
-  async function openArea(mine: Located, hit: TribalHit, words: TribalPlaceWords | null): Promise<void> {
-    const named = words ?? (await tribalPlaceWords(hit, null).catch(() => null));
-    if (located !== mine || !named) return;
-    mine.open = false;
+  async function openArea(
+    mine: Located,
+    hit: TribalHit,
+    words: Promise<TribalPlaceWords | null>,
+    intent: number
+  ): Promise<void> {
+    const current = (): boolean => located === mine && isCurrentBriefingIntent(intent);
+    let reopen = false;
+    try {
+      const named = await words;
+      if (!current()) return;
+      if (named) {
+        const opened = await openTribalBriefingFor(map, hit, named, current, () => {
+          reopen = mine.open;
+          mine.areaUnavailable = false;
+          setOpen(mine, false);
+        });
+        if (opened) return;
+      }
+    } catch (err: unknown) {
+      if (!current()) return;
+      console.warn('[locate] Tribal lands briefing failed.', err);
+    }
+    if (!current()) return;
+    mine.areaUnavailable = true;
+    if (reopen) mine.open = true;
     render();
-    await openTribalBriefingFor(map, hit, named, () => located === mine);
+    say(TRIBAL_BRIEFING_UNAVAILABLE);
   }
 
   function checkTribal(mine: Located): void {
+    const intent = nextBriefingIntent();
     mine.check?.abort();
     const check = new AbortController();
     mine.check = check;
     mine.work.signal.addEventListener('abort', () => check.abort(), { once: true });
     mine.tribal = 'running';
     mine.place = null;
+    mine.areaUnavailable = false;
     render();
     say('Checking Tribal lands near you.');
     const current = (): boolean => located === mine && mine.check === check && !check.signal.aborted;
@@ -405,8 +455,8 @@ export function createLocate(map: maplibregl.Map, button: HTMLButtonElement, sta
         const words = inside ? await tribalPlaceWords(inside.hit, inside.biaLandArea).catch(() => null) : null;
         if (!current()) return;
         finish(result, words);
-        if (inside && words) void openArea(mine, inside.hit, words);
-        else render();
+        render();
+        if (inside) void openArea(mine, inside.hit, Promise.resolve(words), intent);
       })
       .catch((err: unknown) => {
         // A failed check says only that it could not be completed, never what is or is not there.
@@ -516,12 +566,36 @@ export function createLocate(map: maplibregl.Map, button: HTMLButtonElement, sta
         blocks.push({ type: 'text', text: `Its briefing is titled ${mine.place.title}.` });
       }
       if (mine.place?.caveat) blocks.push({ type: 'text', text: mine.place.caveat, style: 'caveat' });
+      if (mine.areaUnavailable) {
+        const { hit, biaLandArea } = verdict;
+        blocks.push({
+          type: 'actions',
+          items: [
+            {
+              id: 'area',
+              label: 'Try opening the briefing again',
+              style: 'primary',
+              run: () => {
+                const words = mine.place ? Promise.resolve(mine.place) : tribalPlaceWords(hit, biaLandArea);
+                void openArea(mine, hit, words, nextBriefingIntent());
+              }
+            }
+          ]
+        });
+      }
     } else if (verdict.kind === 'near') {
       const first = verdict.hits[0];
       if (first) {
         blocks.push({
           type: 'actions',
-          items: [{ id: 'area', label: `Open ${first.name}`, style: 'primary', run: () => void openArea(mine, first, null) }]
+          items: [
+            {
+              id: 'area',
+              label: `Open ${first.name}`,
+              style: 'primary',
+              run: () => void openArea(mine, first, tribalPlaceWords(first, null), nextBriefingIntent())
+            }
+          ]
         });
       }
     } else if (verdict.kind === 'incomplete') {
@@ -554,7 +628,7 @@ export function createLocate(map: maplibregl.Map, button: HTMLButtonElement, sta
 
     const copy = locatedCopy(mine.fix, mine.finding);
     const blocks: CardBlock[] = [];
-    if (!copy.certain) {
+    if (!copy.certain || (mine.stateUnavailable && mine.tribal === 'idle')) {
       if (copy.states.length > 0) {
         blocks.push({
           type: 'actions',
@@ -562,11 +636,14 @@ export function createLocate(map: maplibregl.Map, button: HTMLButtonElement, sta
             id: `open-${place.code}`,
             label: `Open ${place.name}`,
             style: index === 0 ? 'primary' : 'quiet',
-            run: () => openState(mine, place)
+            run: () => openState(mine, place, nextBriefingIntent())
           }))
         });
       } else if (mine.finding === null) {
-        blocks.push({ type: 'actions', items: [{ id: 'name', label: 'Try again', style: 'primary', run: () => nameThePlace(mine) }] });
+        blocks.push({
+          type: 'actions',
+          items: [{ id: 'name', label: 'Try again', style: 'primary', run: () => nameThePlace(mine, nextBriefingIntent()) }]
+        });
       } else {
         blocks.push({
           type: 'actions',
@@ -577,6 +654,7 @@ export function createLocate(map: maplibregl.Map, button: HTMLButtonElement, sta
 
     let title = copy.title;
     let qualifier = copy.qualifier;
+    if (mine.stateUnavailable && mine.tribal === 'idle') qualifier = `${qualifier} ${STATE_BRIEFING_UNAVAILABLE}`.trim();
     // Tribal lands are checked only where this map named a state: its boundary layers are United States sources.
     if (copy.states.length > 0) {
       if (mine.tribal === 'idle') {
@@ -610,7 +688,10 @@ export function createLocate(map: maplibregl.Map, button: HTMLButtonElement, sta
     return {
       tone,
       title,
-      lines: [`${accuracy} ${qualifier}`.trim()],
+      lines: [
+        `${accuracy} ${qualifier}`.trim(),
+        ...(mine.areaUnavailable ? [TRIBAL_BRIEFING_UNAVAILABLE] : [])
+      ],
       bound: null,
       blocks,
       fold: {
@@ -736,7 +817,7 @@ export function createLocate(map: maplibregl.Map, button: HTMLButtonElement, sta
   }).observe(app, { attributes: true, attributeFilter: ['data-sheet-detent'] });
 
   return {
-    press(): void {
+    press(intent?: number): void {
       if (isInFlight(state.phase)) {
         cancel();
       } else if (isLocated(state.phase)) {
@@ -746,7 +827,7 @@ export function createLocate(map: maplibregl.Map, button: HTMLButtonElement, sta
         // a wider window) starts nothing: there would be no cell or card to
         // remove it with (review finding R2-12).
         if (offered && preference === 'unset') setPreference('no');
-        void begin(false);
+        void begin(false, false, intent);
       }
     },
     offer(): void {
@@ -760,8 +841,8 @@ export function createLocate(map: maplibregl.Map, button: HTMLButtonElement, sta
         say('Find your place: an offer to locate you is on the map. Your position stays on this device.');
       });
     },
-    locateOnLaunch(): void {
-      if (state.phase === 'idle' && inShell()) void begin(false, true);
+    locateOnLaunch(intent: number): void {
+      if (state.phase === 'idle' && inShell() && isCurrentBriefingIntent(intent)) void begin(false, true, intent);
     }
   };
 }

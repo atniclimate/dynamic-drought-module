@@ -206,9 +206,9 @@ test.describe('PS-CORE PLACE studio', () => {
     ).toHaveCount(1);
     await page.locator('#place-option-state-0').click();
     await expect(page.locator('#place-selection-title')).toHaveText('Oregon');
-    await expect(page.locator('#place-capability-selectable')).toContainText('available');
-    await expect(page.locator('#place-capability-briefable')).toContainText('available');
-    await expect(page.locator('#place-capability-overlap-computable')).toContainText(
+    await expect(page.locator('#place-capability-selectable > span')).toHaveText('available');
+    await expect(page.locator('#place-capability-briefable > span')).toHaveText('available');
+    await expect(page.locator('#place-capability-overlap-computable > span')).toHaveText(
       'available'
     );
 
@@ -279,9 +279,9 @@ test.describe('PS-CORE PLACE studio', () => {
     await page.locator('#place-studio-search').fill('Yakima');
     await page.locator('#place-option-watershed-0').click();
     await expect(page.locator('#place-selection-title')).toHaveText('Yakima (HUC 1703)');
-    await expect(page.locator('#place-capability-selectable')).toContainText('available');
-    await expect(page.locator('#place-capability-briefable')).toContainText('available');
-    await expect(page.locator('#place-capability-overlap-computable')).toContainText(
+    await expect(page.locator('#place-capability-selectable > span')).toHaveText('available');
+    await expect(page.locator('#place-capability-briefable > span')).toHaveText('available');
+    await expect(page.locator('#place-capability-overlap-computable > span')).toHaveText(
       'available'
     );
   });
@@ -294,6 +294,10 @@ test.describe('PS-CORE PLACE studio', () => {
       release = resolve;
     });
     await page.route('**/wbd/MapServer/*/query?*', async (route) => {
+      if (new URL(route.request().url()).searchParams.get('returnGeometry') !== 'false') {
+        await route.fallback();
+        return;
+      }
       await catalogGate;
       await route.fulfill({
         status: 200,
@@ -301,14 +305,18 @@ test.describe('PS-CORE PLACE studio', () => {
         body: JSON.stringify({ features: [] })
       });
     });
-    await gotoApp(page, '?view=brief&layers=places&studio=place');
-    await page.locator('#place-type-watershed').click();
-
+    // Opening the studio after map boot gives the held catalog its normal fetch budget.
+    await gotoApp(page, '?view=brief&layers=places');
     const listPanel = page.locator('#place-list-panel');
-    await expect(listPanel).toHaveAttribute('aria-busy', 'true');
-    await expect(listPanel.locator('#place-list-status')).toHaveText('Loading places...');
+    try {
+      await page.locator('#place-studio-entry').click();
+      await page.locator('#place-type-watershed').click();
+      await expect(listPanel).toHaveAttribute('aria-busy', 'true');
+      await expect(listPanel.locator('#place-list-status')).toHaveText('Loading places...');
+    } finally {
+      release();
+    }
 
-    release();
     await expect(listPanel).toHaveAttribute('aria-busy', 'false');
     await expect(listPanel.locator('#place-list-status')).toHaveText(
       'No places are listed for this type yet.'
@@ -480,17 +488,17 @@ test.describe('DDM-P2-T09: one canonical place reference', () => {
     await page.locator('#impact-panel .impact-panel-close').click();
     await expect(page.locator('#impact-panel')).toBeHidden();
 
-    // The click door: in Brief a place click opens the place's briefing
-    // directly (owner, 2026-11-13), with no popup and no door to press.
+    // The Brief map click selects and lights the same State.
+    await page.locator('#region-select').selectOption('region:washington_state');
+    await expect(page.locator('#app')).not.toHaveAttribute('data-place-selected', '');
     await waitForLayerSettled(page, 'states');
     const box = await page.locator('#map').boundingBox();
     if (!box) throw new Error('map container has no box');
-    const panel = page.locator('#impact-panel');
     await expect(async () => {
       await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-      await expect(panel).toBeVisible({ timeout: 1500 });
+      await expect(page.locator('#app')).toHaveAttribute('data-place-selected', '', { timeout: 1500 });
     }).toPass({ timeout: 20_000 });
-    await expect(page.locator('#impact-panel-title')).toHaveText('Washington');
+    await expect(page.locator('#impact-panel')).toBeHidden();
     await expect(page.locator('.maplibregl-popup')).toHaveCount(0);
     await expect(page.locator('[data-ddm-impact-trigger]')).toHaveCount(0);
     await expect.poll(stamp, { timeout: 15_000 }).toMatch(/^us-states:\d+$/);

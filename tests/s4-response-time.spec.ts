@@ -1,5 +1,6 @@
-import { test, expect, type Page } from './offline-test';
+import { test, expect, continueLocalRoute, type Page } from './offline-test';
 import { gotoApp, waitForLayerSettled } from './helpers';
+import { isNwsWwaRequestUrl } from './nws-wwa-fixtures';
 
 /**
  * S4c: the desktop Brief place click and the compact temporal adapter (the
@@ -7,19 +8,17 @@ import { gotoApp, waitForLayerSettled } from './helpers';
  *
  * The response case drives the live reservation layer against the synthetic
  * route fixture (gotoApp's boundary stubs): a center click is a real
- * place-bearing hit. Since the owner's 2026-11-13 ruling ("clicking on a place
- * should open the impact briefing drawer") it opens the place's briefing on
- * the desktop Brief shell: never a map popup, and never the panel-foot card,
- * which carried the place response before.
+ * place-bearing hit. Desktop Brief selects the place, and the person opens
+ * its briefing through IMPACT BRIEF.
  */
 
-async function clickCenterForBriefing(page: Page): Promise<void> {
+async function clickCenterForReservation(page: Page): Promise<void> {
   const box = await page.locator('#map').boundingBox();
   if (!box) throw new Error('map container has no box');
-  const panel = page.locator('#impact-panel');
+  const brief = page.locator('#region-briefing-btn');
   await expect(async () => {
     await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-    await expect(panel).toBeVisible({ timeout: 1500 });
+    await expect(brief).toHaveAccessibleName(/^Impact brief: Synthetic Reservation Fixture\b/, { timeout: 1500 });
   }).toPass({ timeout: 30_000 });
 }
 
@@ -44,20 +43,138 @@ async function stubUsdmTimeSurface(page: Page): Promise<void> {
 }
 
 test.describe('S4c desktop Brief place click', () => {
-  test('a place-bearing click in desktop Brief opens its briefing: no popup, no panel-foot card, no door', async ({
+  test('a map place picked during a delayed State search keeps the selection', async ({ page }) => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let requested = false;
+    await page.route('**/data/us-states.geojson', async (route) => {
+      requested = true;
+      await held;
+      await continueLocalRoute(route);
+    });
+    // The independent reservation layer can answer while the State bundle is held.
+    try {
+      await gotoApp(page, '?view=brief&region=washington_state&layers=bia-reservations', { bootIdle: false });
+      await waitForLayerSettled(page, 'bia-reservations');
+      await page.locator('#brief-search [data-ddm-search]').fill('california');
+      await page.locator('#brief-search [data-search-kind="place"][data-search-id="CA"]').click();
+      await expect.poll(() => requested).toBe(true);
+      await clickCenterForReservation(page);
+      const response = page.waitForResponse('**/data/us-states.geojson');
+      release();
+      await (await response).finished();
+      await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      const door = page.locator('#region-briefing-btn');
+      await expect(door).toHaveAccessibleName(/^Impact brief: Synthetic Reservation Fixture\b/);
+      await expect(page.locator('#impact-panel')).toBeHidden();
+      await door.click();
+      await expect(page.locator('#impact-panel-title')).toHaveText('Synthetic Reservation Fixture');
+    } finally {
+      release();
+    }
+  });
+
+  test('a reissued warning starts unpressed after expiring on the same selected land', async ({ page }) => {
+    type MapCamera = { getContainer(): HTMLElement; getCenter(): { lng: number } };
+    type WarningMapWindow = Window & { warningMaps?: MapCamera[] };
+    await page.addInitScript(() => {
+      const maps: MapCamera[] = [];
+      (window as WarningMapWindow).warningMaps = maps;
+      Object.defineProperty(Object.prototype, '_onWindowOnline', {
+        configurable: true,
+        set(this: MapCamera, value: unknown) {
+          Object.defineProperty(this, '_onWindowOnline', { configurable: true, enumerable: true, writable: true, value });
+          maps.push(this);
+        }
+      });
+    });
+    const longitude = () => page.evaluate(() => (window as WarningMapWindow).warningMaps
+      ?.find((map) => map.getContainer().id === 'map')?.getCenter().lng ?? NaN);
+    const now = Date.parse('2026-07-29T12:30:00Z');
+    const expires = now + 90_000;
+    const reissueExpires = now + 60 * 60_000;
+    let reissued = false;
+    await page.clock.install({ time: now });
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.route(isNwsWwaRequestUrl, (route) => route.fulfill({ json: {
+      type: 'FeatureCollection',
+      features: [{
+        type: 'Feature',
+        properties: {
+          prod_type: 'Extreme Heat Warning', onset: reissued ? expires : now - 60_000,
+          ends: reissued ? reissueExpires : expires, expiration: reissued ? reissueExpires : expires, wfo: 'KOTX'
+        },
+        geometry: {
+          type: 'Polygon',
+          coordinates: reissued
+            ? [[[-126, 45], [-116, 45], [-116, 50], [-126, 50], [-126, 45]]]
+            : [[[-125, 45], [-116, 45], [-116, 50], [-125, 50], [-125, 45]]]
+        }
+      }]
+    } }));
+    await gotoApp(page, '?region=washington_state&view=brief&layers=bia-reservations');
+    await waitForLayerSettled(page, 'bia-reservations');
+    await clickCenterForReservation(page);
+    const warning = page.locator('#region-indicators .brief-row--heat');
+    await expect(warning).toHaveText('Extreme Heat Warning');
+    await warning.click();
+    await expect(warning).toHaveAttribute('aria-pressed', 'true');
+    await expect.poll(longitude).toBeCloseTo(-120.5, 1);
+    await page.clock.fastForward(90_001);
+    await expect(warning).toHaveCount(0);
+    await expect(page.locator('#app')).toHaveAttribute('data-place-selected', '');
+    await expect(page.locator('#region-briefing-btn')).toHaveAccessibleName(/^Impact brief: Synthetic Reservation Fixture\b/);
+
+    reissued = true;
+    await page.clock.fastForward(5 * 60_000 + 1);
+    await expect(warning).toHaveAttribute('aria-pressed', 'false');
+    await warning.click();
+    await expect(warning).toHaveAttribute('aria-pressed', 'true');
+    await expect.poll(longitude).toBeCloseTo(-121, 1);
+  });
+
+  test('a new warning appears while a quiet selection stays in view with the map alerts off', async ({ page }) => {
+    const now = Date.parse('2026-07-29T12:30:00Z');
+    const expires = now + 60 * 60_000;
+    let issued = false;
+    await page.clock.install({ time: now });
+    await page.route(isNwsWwaRequestUrl, (route) => route.fulfill({ json: {
+      type: 'FeatureCollection',
+      features: issued ? [{
+        type: 'Feature',
+        properties: { prod_type: 'Extreme Heat Warning', onset: now, ends: expires, expiration: expires, wfo: 'KOTX' },
+        geometry: { type: 'Polygon', coordinates: [[[-125, 45], [-116, 45], [-116, 50], [-125, 50], [-125, 45]]] }
+      }] : []
+    } }));
+    const quietResponse = page.waitForResponse((response) => isNwsWwaRequestUrl(new URL(response.url())));
+    await gotoApp(page, '?region=washington_state&view=brief&layers=bia-reservations');
+    await waitForLayerSettled(page, 'bia-reservations');
+    await clickCenterForReservation(page);
+    await (await quietResponse).finished();
+    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    const warning = page.locator('#region-indicators .brief-row--heat');
+    await expect(warning).toHaveCount(0);
+
+    issued = true;
+    await page.clock.fastForward(5 * 60_000 + 1);
+    await expect(warning).toHaveText('Extreme Heat Warning');
+    await expect(page.locator('#region-briefing-btn')).toHaveAccessibleName(/^Impact brief: Synthetic Reservation Fixture\b/);
+  });
+
+  test('a place-bearing click in desktop Brief selects the place for its Impact Brief', async ({
     page
   }) => {
     // The reservation layer alone, so the one place under the centre is the
     // synthetic reservation and the briefing's title is known.
     await gotoApp(page, '?region=washington_state&view=brief&layers=bia-reservations');
     await waitForLayerSettled(page, 'bia-reservations');
-    await clickCenterForBriefing(page);
-
-    await expect(page.locator('#impact-panel-title')).toHaveText('Synthetic Reservation Fixture');
-    // The briefing is the one answer: no map popup, no foot card, no door to it.
+    await clickCenterForReservation(page);
+    await expect(page.locator('#impact-panel')).toBeHidden();
     await expect(page.locator('.maplibregl-popup')).toHaveCount(0);
     await expect(page.locator('#panel-response .coordinated-response')).toHaveCount(0);
     await expect(page.locator('[data-ddm-impact-trigger]')).toHaveCount(0);
+    await page.locator('#region-briefing-btn').click();
+    await expect(page.locator('#impact-panel-title')).toHaveText('Synthetic Reservation Fixture');
   });
 });
 

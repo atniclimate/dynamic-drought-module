@@ -1,5 +1,7 @@
 import { test, expect, type Page, type Route } from './offline-test';
 import { readFileSync } from 'node:fs';
+import type { Polygon } from 'geojson';
+import { fulfillNifcFeatures } from './wildfire-fixtures';
 import { installBoundaryStubs } from './tribal-fixtures';
 import { installMinimapAnalysisStubs } from './minimap-fixtures';
 import { serializePopupFrame, type PopupModel } from '../src/ui/popup-frame';
@@ -58,6 +60,7 @@ test('briefing warning ring changes width only and keeps a 2px reduced-motion ed
   }
 });
 import { gotoApp, layerCheckbox, layerPill, waitForLayerSettled } from './helpers';
+import { stubUsdmBriefingReads, TEST_USDM_SNAPSHOT } from './usdm-fixtures';
 import { AIANNH_ROUTE, routeGeojson } from './tribal-fixtures';
 import { HAZARD_CLUSTERS, type HazardClusterKey } from '../src/config/clusters';
 import { modeLayers } from './defaults';
@@ -108,7 +111,7 @@ async function holdExternalNetwork(page: Page): Promise<void> {
 }
 
 /** A small square, `size` degrees, from its south-west corner. */
-function square(west: number, south: number, size: number): unknown {
+function square(west: number, south: number, size: number): Polygon {
   return {
     type: 'Polygon',
     coordinates: [[[west, south], [west + size, south], [west + size, south + size], [west, south + size], [west, south]]]
@@ -120,8 +123,7 @@ function square(west: number, south: number, size: number): unknown {
  * (tests/tribal-fixtures.ts syntheticBiaBody, -123.5..-118.0 by 46.0..48.6)
  * inside its corners, far from the map centre the click lands on, so the
  * reservation, not a perimeter, wins the click (point-event outranks every
- * boundary; src/ui/popup-conditions.ts). The minimap's count POST falls
- * through to the suite's WFIGS default (tests/wildfire-fixtures.ts).
+ * boundary; src/ui/popup-conditions.ts).
  */
 async function routePerimeters(page: Page, names: readonly string[]): Promise<void> {
   const corners: ReadonlyArray<readonly [number, number]> = [
@@ -139,10 +141,7 @@ async function routePerimeters(page: Page, names: readonly string[]): Promise<vo
   };
   await page.route(
     (url) => url.href.includes('/WFIGS_Interagency_Perimeters_Current/'),
-    (route: Route) =>
-      route.request().method() === 'GET'
-        ? route.fulfill({ status: 200, contentType: 'application/geo+json', body: JSON.stringify(body) })
-        : route.fallback()
+    (route: Route) => fulfillNifcFeatures(route, body.features)
   );
 }
 
@@ -150,6 +149,26 @@ const BIA_TITLE = 'Synthetic Reservation Fixture';
 const DOOR_FIRE = 'Synthetic Door Fixture Fire';
 
 test.describe('place popups: the briefing door', () => {
+  for (const door of ['popup', 'sidebar'] as const) {
+    test(`the desktop Console ${door} briefs the published area of a fresh reservation click`, async ({ page }) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await stubUsdmBriefingReads(page, TEST_USDM_SNAPSHOT);
+      await gotoApp(page, '?region=washington_state&view=console&layers=bia-reservations');
+      await waitForLayerSettled(page, 'bia-reservations');
+
+      const popup = await clickCentreUntilFramed(page, MAP_ROOT, 'bia-reservations-fill');
+      await expect(popup.locator('[data-popup-slot="title"]')).toHaveText(BIA_TITLE);
+      const sidebarDoor = page.locator('#region-briefing-btn');
+      await expect(sidebarDoor).toHaveAccessibleName(/^Impact brief: Synthetic Reservation Fixture\b/);
+
+      const panel = page.locator('#impact-panel');
+      await (door === 'popup' ? popup.locator('[data-ddm-impact-trigger]') : sidebarDoor).click();
+      await expect(panel.locator('#impact-panel-title')).toHaveText(BIA_TITLE);
+      await expect(panel).toContainText('is the worst in this area');
+      if (door === 'popup') await expect(popup).toHaveCount(0);
+    });
+  }
+
   test('every briefing door names the place it opens, with one label in every mode', async ({ page }) => {
     test.setTimeout(240_000);
     await holdExternalNetwork(page);

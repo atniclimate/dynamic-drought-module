@@ -132,8 +132,6 @@ test('a place outside the Northwest reads every source that covers it, with no r
     }
   });
 
-  // The pick opens the chosen place's briefing (owner 2026-11-13), so the
-  // routes and the request log above are in place before it.
   await page.locator('#brief-search [data-ddm-search]').fill('kansas');
   await page
     .locator(
@@ -141,6 +139,7 @@ test('a place outside the Northwest reads every source that covers it, with no r
     )
     .click();
   await expect(page.locator('#brief-place-name')).toHaveText('Kansas');
+  await page.locator('#region-briefing-btn').click();
   const panel = page.locator('#impact-panel');
   await expect(panel).toBeVisible();
   await expect(panel.locator('.impact-capability-unavailable')).toHaveCount(0);

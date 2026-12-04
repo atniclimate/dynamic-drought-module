@@ -583,6 +583,14 @@ function fillTreatment(
   return { kind: 'solid', color: fill };
 }
 
+/**
+ * Said on `window` after a framing or an ocean is chosen here. The stores stay
+ * silent when the choice is the one they already hold, and the choice still
+ * counts: the sidebar lets go of a place the desktop panel was holding
+ * (`releaseDoorSelection`, src/ui/sidebar.ts).
+ */
+const GEOGRAPHY_CHOSEN_EVENT = 'ddm:geography-chosen';
+
 /** Commit a minimap choice: store write plus camera fit, one gesture. */
 function choose(map: maplibregl.Map, key: FramingKey): void {
   // A framing choice is an explicit camera gesture: it drops any ocean
@@ -592,6 +600,7 @@ function choose(map: maplibregl.Map, key: FramingKey): void {
   setFraming(key);
   followGeography();
   fitFraming(map, key);
+  window.dispatchEvent(new Event(GEOGRAPHY_CHOSEN_EVENT));
 }
 
 /** One ocean gesture enters ENSO and fits that ocean, the same three calls
@@ -600,11 +609,12 @@ function chooseOcean(map: maplibregl.Map, key: OceanKey): void {
   requestOcean(key);
   requestBasemapMode(map, defaultBasemapFor('enso'));
   fitOcean(map, key);
+  window.dispatchEvent(new Event(GEOGRAPHY_CHOSEN_EVENT));
 }
 
 function oceanAccessibleName(key: OceanKey): string {
   const ocean = OCEANS[key];
-  return `${ocean.label}. Switch to the El Nino / Southern Oscillation sea-surface-temperature anomaly display and fit this ocean camera. ${ocean.provenance}`;
+  return `${ocean.label}. Switch to the El Niño / Southern Oscillation sea-surface-temperature anomaly display and fit this ocean camera. ${ocean.provenance}`;
 }
 
 function accessibleName(
@@ -907,7 +917,7 @@ export function Minimap({
       : null;
   const ensoScaleAccessibleText =
     showIndexLabel && ensoPhase !== null
-      ? `${UNSHADED_NOTE} ${ensoStaleAsOf !== null ? `As of the CPC snapshot dated ${ensoStaleAsOf}, the` : 'The'} operational Relative Oceanic Nino Index ${ensoStaleAsOf !== null ? 'read' : 'reads'} ${ensoPhase.conditionsName} conditions for the ${ensoPhase.season} ${ensoPhase.year} season` +
+      ? `${UNSHADED_NOTE} ${ensoStaleAsOf !== null ? `As of the CPC snapshot dated ${ensoStaleAsOf}, the` : 'The'} operational Relative Oceanic Niño Index ${ensoStaleAsOf !== null ? 'read' : 'reads'} ${ensoPhase.conditionsName} conditions for the ${ensoPhase.season} ${ensoPhase.year} season` +
         (ensoPhase.emerging && ensoStaleAsOf === null
           ? `, with the historical five-season episode classification still reading ${ensoPhase.phaseName}`
           : '') +

@@ -80,13 +80,17 @@ import type { LayerController, LayerControllerView } from '../state/layer-contro
 import { openStateBriefing } from '../state/deep-link';
 import {
   isCurrentBriefingIntent,
+  isImpactPanelShellOpen,
+  needsBriefingOutline,
   nextBriefingIntent,
+  openClickedAreaBriefing,
   openImpactPanel,
   closeImpactPanel
 } from './impact-panel';
 import { regionIsUnitedStates } from '../config/region-capability';
-import { getPlaceSelection, onPlaceSelectionChange } from '../state/place-selection';
+import { getPlaceSelection, onPlaceSelectionChange, setPlaceSelection } from '../state/place-selection';
 import type { PlaceSelection } from '../state/place-selection';
+import { desktopPanelShowing, onDesktopPanelChange } from './desktop-shell';
 import {
   ensureBriefHeadSearch,
   refreshLayersStudioEntry,
@@ -184,6 +188,27 @@ import { showToast } from './overlay';
 import { escapeHtml } from '../util/escape';
 import { createChunkLoader } from '../util/chunk-retry';
 import { loadSearchController } from './search-chunk';
+
+const loadDesktopBrief = createChunkLoader(() => import('./desktop-brief'), import.meta.url);
+let desktopBrief: Awaited<ReturnType<typeof loadDesktopBrief>> | undefined;
+let loadingDesktopBrief = false;
+
+function maybeLoadDesktopBrief(map: maplibregl.Map): void {
+  if (desktopBrief || loadingDesktopBrief || !desktopPanelShowing()) return;
+  const button = document.getElementById('region-briefing-btn');
+  const select = document.getElementById('region-select');
+  if (!(button instanceof HTMLButtonElement) || !(select instanceof HTMLSelectElement)) return;
+  loadingDesktopBrief = true;
+  void loadDesktopBrief().then((brief) => {
+    brief.mountDesktopBrief(map, button, select);
+    desktopBrief = brief;
+    updateRegionBriefingTrigger(STATE.currentRegion);
+  }).catch((err: unknown) => {
+    console.warn('[sidebar] desktop briefing controls could not load:', err);
+  }).finally(() => {
+    loadingDesktopBrief = false;
+  });
+}
 
 // ---------------------------------------------------------------------------
 // Module-level state
@@ -656,8 +681,13 @@ function selectRegion(
   // layer signature. See src/state/region-store.ts.
   setCurrentRegion(key);
   // An explicit region choice commits a geography (DR-270); the boot fit shows
-  // what its link parsed to.
-  if (!silent) followGeography();
+  // what its link parsed to. It is also the new selection: a place the desktop
+  // door was holding steps aside (after the region is current, so the door
+  // reads the region and not the one just left).
+  if (!silent) {
+    followGeography();
+    chooseDoorGeography(map);
+  }
 
   // The region math lives once, in src/map/camera-fit.ts (D1 M8). Suppress
   // the fit animation for reduced-motion users (WCAG 2.3.3, #7).
@@ -779,7 +809,10 @@ function dropMovedPlaceView(map: maplibregl.Map): void {
 
 /** A search or deep-link place choice. */
 function notePlaceView(map: maplibregl.Map, place: PlaceSelection): void {
-  // A map click carries no pointInsidePlace and does not move the camera.
+  // A search or deep-link context carries pointInsidePlace: the camera went to
+  // the place. A map click's context does not, and announces its own framing
+  // instead (the `ddm:city-view` listener below) on the desktop panel; off it a
+  // click moves no camera.
   if (place.context.pointInsidePlace) noteViewLeftRegion(map);
 }
 
@@ -868,6 +901,12 @@ function buildRegionSelect(): void {
       handleRegionChoice(rawKey as RegionKey);
       return;
     }
+    // A framing or an ocean view chosen here is the new selection, even when
+    // the store already holds it (after a place the menu reads "Selected
+    // place", so the same choice is a change here and none in the store): a
+    // place the desktop door was holding steps aside. A region does the same
+    // in selectRegion, and a choice on the minimap through the stores.
+    chooseDoorGeography(map);
     if (kind === 'ocean' && rawKey && rawKey in OCEANS) {
       // One gesture enters ENSO and fits the ocean camera (D-0.7.0-053); the
       // framing store is untouched so the prior land framing survives a clear.
@@ -898,30 +937,77 @@ function buildRegionSelect(): void {
     );
   });
 
-  // The keyboard-reachable impact briefing trigger (critical-review
-  // #9). It sits after the radiogroup as an ordinary tabbable button (not part
-  // of the roving-tabindex group), so a keyboard user reaches it with one Tab.
-  // It opens the selected region's anchored state briefing, the same panel a
-  // map click builds; selectRegion() shows/labels or hides it per region. Being
-  // a real focusable opener, it also completes the impact panel's focus-restore
-  // (#16): focus returns here when the briefing closes.
+  // The keyboard-reachable impact briefing trigger (critical-review #9): an
+  // ordinary tabbable button under the drop-down, reached with one Tab. On the
+  // desktop panel it is IMPACT BRIEF, the door to the briefing for whatever is
+  // selected (below). On a phone, in an embed and with the panel collapsed it
+  // opens the selected place's briefing, else the selected region's anchored
+  // State briefing, the same panel a map click builds. updateRegionBriefingTrigger()
+  // shows, labels or hides it. Being a real focusable opener, it also completes
+  // the impact panel's focus-restore (#16): focus returns here when the
+  // briefing closes.
   const briefingBtn = document.createElement('button');
   briefingBtn.type = 'button';
   briefingBtn.id = 'region-briefing-btn';
   briefingBtn.className = 'region-briefing-btn';
   briefingBtn.hidden = true;
+  let outlineRequest = 0;
   briefingBtn.addEventListener('click', () => {
     const map = mapRef;
     if (!map || !mapDependentControlsEnabled) return;
-    // Front door (F3): a selected map place takes precedence, opening the same
-    // briefing its boundary popup would. Otherwise fall back to the
-    // region-anchored briefing. The anchor path resolves after an async
-    // boundary fetch, so it carries the standard yield guard: any panel
-    // interaction after THIS click (another open, an Escape close) wins
-    // over this one instead of being stomped by its late resolve.
+    // A selected map place takes precedence over the region-anchored briefing.
     const place = getPlaceSelection();
     if (place) {
-      openImpactPanel(place.context);
+      if (desktopPanelShowing() && needsBriefingOutline(place)) {
+        const request = ++outlineRequest;
+        briefingBtn.setAttribute('aria-busy', 'true');
+        void openSidebarAreaBriefing(place, () => {
+          if (request === outlineRequest) briefingBtn.removeAttribute('aria-busy');
+        });
+      } else {
+        openImpactPanel(place.context);
+      }
+      return;
+    }
+    // IMPACT BRIEF on the desktop panel (owner 2026-12-03): the press opens
+    // the Impact Briefing for whatever is selected. A region that is a State
+    // opens that State's briefing; every other region, and every framing,
+    // opens the briefing for its own area, on the footing a State has (its
+    // outline and a point inside it), else the window titled for the area.
+    // Never a dead button.
+    const brief = desktopBrief;
+    if (brief && desktopPanelShowing()) {
+      const subject = brief.currentBriefSubject();
+      if (!subject || subject.kind === 'place') return;
+      const mode = getViewMode();
+      const intent = nextBriefingIntent();
+      // The area is read asynchronously, and the person may move on while it
+      // is: another region or framing, a place on the map, a release, the panel
+      // leaving. Then the answer is owed nothing, no briefing and no toast.
+      const stillPressed = (): boolean =>
+        isCurrentBriefingIntent(intent) &&
+        getViewMode() === mode &&
+        desktopPanelShowing() &&
+        brief.currentBriefSubject()?.key === subject.key;
+      if (subject.kind === 'region' && subject.state !== null) {
+        void openStateBriefing(map, subject.state, { fit: false, guard: stillPressed });
+        return;
+      }
+      brief.buildAreaContext(subject).then(
+        (context) => {
+          if (stillPressed()) openImpactPanel(context);
+        },
+        (err: unknown) => {
+          console.warn('[sidebar] area briefing could not be prepared.', err);
+          if (!stillPressed()) return;
+          try {
+            brief.openAreaWindow(subject, briefingBtn);
+          } catch (windowErr) {
+            console.warn('[sidebar] area window could not open.', windowErr);
+            showToast(`The impact briefing for ${subject.label} could not open. Try again in a moment.`);
+          }
+        }
+      );
       return;
     }
     const anchor = STATE.currentRegion ? REGIONS[STATE.currentRegion]?.briefing : undefined;
@@ -932,25 +1018,81 @@ function buildRegionSelect(): void {
       guard: () => isCurrentBriefingIntent(intent)
     });
   });
-  select.insertAdjacentElement('afterend', briefingBtn);
-
+  // Panel order: the drop-down, its side list (out of flow), the spacer line,
+  // the briefing door, then the readings.
+  const placeRule = select.parentElement?.querySelector('.place-rule') ?? null;
+  (placeRule ?? select).insertAdjacentElement('afterend', briefingBtn);
   // Reflect the region active at build time (boot applies it again via selectRegion).
   syncRegionSelect();
   updateRegionBriefingTrigger(STATE.currentRegion);
 }
 
+async function openSidebarAreaBriefing(place: PlaceSelection, clearBusy: () => void): Promise<void> {
+  let stillSelected = true;
+  const release = (): void => {
+    stillSelected = false;
+    clearBusy();
+  };
+  const stopSelection = onPlaceSelectionChange((selected) => {
+    if (selected !== place) release();
+  });
+  const stopPanel = onDesktopPanelChange(() => {
+    if (!desktopPanelShowing()) release();
+  });
+  try {
+    await openClickedAreaBriefing(place, () => stillSelected && getPlaceSelection() === place && desktopPanelShowing());
+  } finally {
+    stopSelection();
+    stopPanel();
+    clearBusy();
+  }
+}
+
 /**
- * Show, label, or hide the region-briefing trigger for the active region (#9).
- * A region with a briefing anchor shows an explicit trigger naming the boundary
- * the briefing describes; a region that spans several states (or the national
- * framing) has no anchor and hides the trigger. So does an active minimap
- * framing camera (D1 M4, found-025): the door never names a place the camera
- * has left, so it hides under a framing and returns once a region is chosen
- * again (selectRegion clears the framing before relabeling, :585-586, :623).
+ * On the desktop panel a place is selected first and IMPACT BRIEF is its
+ * door, so a selected place can stand with no popup and no briefing holding
+ * it. Choosing a region, a framing or an ocean view then makes that the
+ * selection: the place steps aside, and so does any briefing still on its way
+ * for the old selection (a late open is retired by declaring a newer intent).
+ * A place whose briefing is open is the briefing's own and stays (a move
+ * between regions keeps an open briefing).
+ *
+ * The one release for every such choice: selectRegion for a region (the
+ * drop-down and Reset), the drop-down's own handler for a framing or an ocean
+ * view, and the framing and cluster stores for a choice made on the minimap.
+ */
+function releaseDoorSelection(): void {
+  if (!desktopPanelShowing()) return;
+  nextBriefingIntent();
+  if (getPlaceSelection() !== null && !isImpactPanelShellOpen()) setPlaceSelection(null);
+}
+
+function chooseDoorGeography(map: maplibregl.Map): void {
+  releaseDoorSelection();
+  maybeLoadDesktopBrief(map);
+}
+
+/**
+ * Show, label, or hide the briefing trigger (#9). On the desktop panel the door
+ * is IMPACT BRIEF (src/ui/brief-indicators.ts): shown for whatever is selected,
+ * a region, a framing or a place, and hidden in the default view. Everywhere
+ * else (a phone, an embed, a collapsed panel) the rules below hold: a selected
+ * place makes it "Open briefing" for that place; otherwise a region with a
+ * briefing anchor shows an explicit trigger naming the boundary the briefing
+ * describes, and a region that spans several states has no anchor and hides it.
+ * So does an active minimap framing (D1 M4, found-025): that door never names a
+ * place the camera has left, so it hides under a framing and returns once a
+ * region is chosen again (selectRegion clears the framing before relabeling).
  */
 function updateRegionBriefingTrigger(regionKey: RegionKey | null | undefined): void {
+  desktopBrief?.closeAreaWindowIfMoved();
   const btn = document.getElementById('region-briefing-btn');
   if (!(btn instanceof HTMLButtonElement)) return;
+  // On the desktop panel the door is IMPACT BRIEF: shown for whatever is
+  // selected, hidden in the default view, filled by the selection's readings
+  // (src/ui/brief-indicators.ts). The phone, an embed and a collapsed panel
+  // keep the button and words below.
+  if (desktopBrief?.refreshBrief()) return;
   // A selected map place takes precedence over the region anchor (F3, the
   // answer-first front door): the button becomes "Open briefing" for the
   // place the user just clicked, the phone's and the Place studio's words.
@@ -1851,7 +1993,16 @@ function wireSidebar(map: maplibregl.Map, onRegionSelect: (key: RegionKey) => vo
         ({ mountSidebarIsland }) =>
           searchLoad
             .then((searchModule) => {
-              const searchProps = searchModule?.buildSearchWiring(map);
+              // The catalog's box is the desktop Console's search, seated above
+              // the drop-down by the shell; its results open in the flyout
+              // there. On a phone the flyout answers null and the list stays
+              // under the box.
+              const searchProps = searchModule
+                ? {
+                    ...searchModule.buildSearchWiring(map),
+                    attachResults: searchModule.attachSearchFlyout
+                  }
+                : undefined;
               mountSidebarIsland(map, controllerForIsland, searchProps);
             })
             .catch((err: unknown) => {
@@ -2059,8 +2210,12 @@ function wireSidebar(map: maplibregl.Map, onRegionSelect: (key: RegionKey) => vo
   onFramingChange(() => {
     dropPlaceView();
     syncRegionSelect();
-    // The door follows the camera (D1 M4, found-025): hide it the instant a
-    // framing takes over, and let a later region choice bring it back.
+    // A framing chosen anywhere, the minimap included, is the new selection: a
+    // place the desktop door was holding steps aside.
+    releaseDoorSelection();
+    // The door follows the selection: IMPACT BRIEF names the framing on the
+    // desktop panel, and the phone's door hides the instant a framing takes
+    // over (D1 M4, found-025) until a region is chosen again.
     updateRegionBriefingTrigger(STATE.currentRegion);
     pushUrl();
   });
@@ -2104,18 +2259,55 @@ function wireSidebar(map: maplibregl.Map, onRegionSelect: (key: RegionKey) => vo
     // The ocean framing rides the cluster store; keep the dropdown on it.
     dropPlaceView();
     syncRegionSelect();
+    // An ocean view chosen anywhere, the minimap included, is the new
+    // selection: a land place the desktop door was holding steps aside, as it
+    // does for a region or a framing.
+    if (getOceanFraming() !== null) releaseDoorSelection();
+    // An ocean view selects no land, and leaving one brings the region back:
+    // the door follows the mode and the ocean choice too.
+    updateRegionBriefingTrigger(STATE.currentRegion);
     pushUrl();
   });
 
-  // The front-door trigger (F3): when a map place is selected or cleared, the
-  // region-briefing button relabels to "Open briefing" for that place, or
+  // The door (F3): when a place is selected or cleared, the briefing button
+  // follows. On the desktop panel it stays IMPACT BRIEF and takes the place's
+  // readings; elsewhere it relabels to "Open briefing" for that place, or
   // reverts to the region anchor.
   onPlaceSelectionChange((place) => {
     updateRegionBriefingTrigger(STATE.currentRegion);
-    if (place) notePlaceView(map, place);
+    // A region's or framing's own area, which its briefing holds as the
+    // selection, is not a place the camera went to: the menu keeps naming the
+    // region.
+    if (place && !desktopBrief?.isAreaContext(place.context)) notePlaceView(map, place);
   });
-  // A city sets no place, so its search (in any host) announces the view instead.
+  // IMPACT BRIEF and its readings start once there is a map to read for, and
+  // follow the panel coming and going (a width change, a collapse, an embed
+  // left). An area the desktop panel selected for a region or a framing is not
+  // a place the person picked: off the panel the door would name it as one, so
+  // it is released as the panel leaves (unless its briefing is still open).
+  onDesktopPanelChange(() => {
+    maybeLoadDesktopBrief(map);
+    const place = getPlaceSelection();
+    if (
+      !desktopPanelShowing() &&
+      place !== null &&
+      desktopBrief?.isAreaContext(place.context) &&
+      !isImpactPanelShellOpen()
+    ) {
+      setPlaceSelection(null);
+    }
+    updateRegionBriefingTrigger(STATE.currentRegion);
+  });
+  maybeLoadDesktopBrief(map);
+  // The camera left the region for a place: a city the search flew to, or a
+  // place the desktop panel selected and framed. Both announce it with this
+  // event (named for the city search that first sent it), and the menu then
+  // names the view instead of the region.
   window.addEventListener('ddm:city-view', () => noteViewLeftRegion(map));
+  // A framing or an ocean chosen on the minimap (src/ui/island/minimap.tsx)
+  // says so itself: choosing the one the stores already hold changes nothing in
+  // them, and it is still the new selection.
+  window.addEventListener('ddm:geography-chosen', () => chooseDoorGeography(map));
   map.on('moveend', () => dropMovedPlaceView(map));
 
   // Apply the URL state, split per the ADR 0002 U1 integration note. The
@@ -2187,6 +2379,7 @@ function wireSidebar(map: maplibregl.Map, onRegionSelect: (key: RegionKey) => vo
   // A mode change re-syncs the URL (view= is state, invariant 2) and
   // guarantees the catalog exists for the console door (idempotent).
   onViewModeChange(() => {
+    desktopBrief?.closeAreaWindow();
     pushUrl();
     void ensureIslandMounted();
   });

@@ -153,15 +153,11 @@ test.describe('DDM-P2-T09: search resolves the same canonical place reference', 
       await gotoApp(page, '?view=console');
       await page.locator(searchInput).fill('washington');
       await page.locator('[data-search-kind="place"][data-search-id="WA"]').click();
-      // The pick opens the place's briefing at once (owner 2026-11-13) and
-      // sets the place selection, so the region-briefing trigger becomes this
-      // place's "Open briefing" door (src/ui/sidebar.ts
-      // updateRegionBriefingTrigger), the way back after a close. Repair R2:
-      // the door shows the place's name above those words.
+      await expect(briefingBtn).toHaveAccessibleName(/^Impact brief: Washington\b/);
+      await expect(page.locator('#impact-panel')).toBeHidden();
+      await briefingBtn.click();
       await expect(page.locator('#impact-panel.open')).toBeVisible();
       await expect(page.locator('#impact-panel-title')).toHaveText('Washington');
-      await expect(briefingBtn.locator('.region-briefing-place')).toHaveText('Washington');
-      await expect(briefingBtn.locator('.region-briefing-action')).toHaveText('Open briefing');
     });
 
     expect(waProperties).not.toBeNull();
@@ -169,7 +165,7 @@ test.describe('DDM-P2-T09: search resolves the same canonical place reference', 
   });
 });
 
-test.describe('Owner 2026-11-13: a search pick opens the briefing, on Priority', () => {
+test.describe('Desktop search selects the place for its Impact Brief', () => {
   test('a Tribal land area chosen in the desktop Brief column opens its briefing on Priority, and a new open returns there', async ({
     page
   }) => {
@@ -180,6 +176,10 @@ test.describe('Owner 2026-11-13: a search pick opens the briefing, on Priority',
     await page.locator('#brief-search [data-search-kind="tribal"][data-search-id="Yakama"]').first().click();
 
     const panel = page.locator('#impact-panel');
+    const briefing = page.locator('#region-briefing-btn');
+    await expect(briefing).toHaveAccessibleName(/^Impact brief: .*Yakama/);
+    await expect(panel).toBeHidden();
+    await briefing.click();
     await expect(panel).toHaveClass(/\bopen\b/, { timeout: 15_000 });
     await expect(panel).toBeVisible();
     await expect(page.locator('#impact-panel-title')).toContainText('Yakama');
@@ -197,6 +197,8 @@ test.describe('Owner 2026-11-13: a search pick opens the briefing, on Priority',
 
     await search.fill('washington');
     await page.locator('#brief-search [data-search-kind="place"][data-search-id="WA"]').click();
+    await expect(briefing).toHaveAccessibleName(/^Impact brief: Washington\b/);
+    await briefing.click();
     await expect(page.locator('#impact-panel-title')).toHaveText('Washington', { timeout: 15_000 });
     await expect(priority).toHaveAttribute('aria-pressed', 'true');
     await expect(full).toHaveAttribute('aria-pressed', 'false');
@@ -208,6 +210,8 @@ test.describe('Owner 2026-11-13: a search pick opens the briefing, on Priority',
     await gotoApp(page, '?view=brief');
     await page.locator('#brief-search [data-ddm-search]').fill('tulsa');
     await page.locator('#brief-search [data-search-kind="city"][data-search-id="Tulsa"]').click();
+    await expect(page.locator('#app')).toHaveAttribute('data-place-selected', '');
+    await page.locator('#region-briefing-btn').click();
     // The State's own briefing (its header is the State's name), resolved from the bundled outlines.
     await expect(page.locator('#impact-panel.open')).toBeVisible({ timeout: 15_000 });
     await expect(page.locator('#impact-panel-title')).toHaveText('Oklahoma');

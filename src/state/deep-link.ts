@@ -24,7 +24,7 @@
  */
 
 import type * as maplibregl from 'maplibre-gl';
-import type { Feature, FeatureCollection } from 'geojson';
+import type { Feature } from 'geojson';
 import type { BoundarySelectionContext, ContainingPlaces } from '../impact/types';
 import { postalCodeFromProperties } from '../config/geography';
 import { isStateCode } from '../config/state-codes';
@@ -32,17 +32,19 @@ import { isStateCode } from '../config/state-codes';
 // The boot slice of the URL catalog, not the catalog (DR-008a): this
 // resolver runs at boot and needs one bundled file.
 import { BOOT_URLS } from '../config/urls-boot';
-import { bboxCenter, bboxToContinuousBounds } from '../util/bbox';
+import { bboxToContinuousBounds } from '../util/bbox';
 import { geometryBboxAcrossAntimeridian } from '../util/antimeridian';
 import { fetchSharedJsonWithBudget, US_STATES_SHARED_KEY } from '../util/fetch';
+import { parseUsStates } from '../util/geojson-checks';
 import {
   isCurrentBriefingIntent,
-  nextBriefingIntent,
   openImpactPanel,
   openImpactPanelUnavailable
 } from '../ui/impact-panel';
 import { isSheetActive, sheetCameraInset, sheetCameraSideInset } from '../ui/mobile-sheet';
 import { edgeColumnInset } from '../ui/edge-column';
+import { clearEmphasis } from './place-emphasis';
+import { setPlaceSelection } from './place-selection';
 import { getCurrentRegion } from './region-store';
 import { showToast } from '../ui/overlay';
 import type { SelectParam } from './url';
@@ -112,16 +114,16 @@ export function briefingCameraPadding(panelWillOpen: boolean): maplibregl.Paddin
  * The caller captures the parameter with `parseSelectParam()` BEFORE the
  * sidebar boots: the sidebar's first `syncUrl` rewrites the URL via
  * `history.replaceState` and (deliberately) drops `select`, so parsing here
- * would race the rewrite and lose. Boot order is load-bearing. A deferred
- * studio composition may supply a route-generation guard so a later route
- * change yields before the camera or briefing changes.
+ * would race the rewrite and lose. The caller also captures the briefing
+ * intent and supplies a route guard so a deferred command yields when a
+ * newer briefing or route takes precedence.
  */
 export async function applyDeepLink(
   map: maplibregl.Map,
-  select: SelectParam | null,
-  routeGuard?: () => boolean
+  select: SelectParam,
+  intent: number,
+  routeGuard: () => boolean
 ): Promise<void> {
-  if (!select) return;
   // A fresh deep link frames the state (fit: true); the shared helper below is
   // also called by the keyboard region-briefing trigger with fit: false so it
   // preserves the user's current framing (#9). The deep link is boot-time
@@ -129,12 +131,11 @@ export async function applyDeepLink(
   // fix): a briefing the user opens or closes while this boundary fetch is
   // in flight is NEWER intent and wins; the late deep link then yields
   // instead of stomping it.
-  const intent = nextBriefingIntent();
+  const guard = () => isCurrentBriefingIntent(intent) && routeGuard();
+  if (!guard()) return;
   await openStateBriefing(map, select.id, {
     fit: true,
-    guard: () =>
-      isCurrentBriefingIntent(intent) &&
-      (routeGuard ? routeGuard() : true)
+    guard
   });
 }
 
@@ -143,8 +144,11 @@ export async function applyDeepLink(
  * Shared by the `select` deep link and the sidebar region-briefing trigger
  * (critical-review #9, the keyboard-reachable path to the briefing). Fetches
  * the bundled state boundary, optionally frames it, and opens the panel with
- * the same boundary context a map click would build. Failures surface as a
- * toast and a console warning, never a silent no-op.
+ * the same boundary context a map click would build (or, with `open: false`,
+ * makes that context the selection and opens nothing). Failures surface as a
+ * toast and a console warning, never a silent no-op; a caller whose `guard`
+ * has gone false is owed neither the open nor a toast.
+ * Returns the facade token when a regular briefing open was requested.
  */
 export async function openStateBriefing(
   map: maplibregl.Map,
@@ -165,8 +169,18 @@ export async function openStateBriefing(
      * padding and returns the padding to use; it never replaces the rule.
      */
     padding?: (base: maplibregl.PaddingOptions) => maplibregl.PaddingOptions;
+    /**
+     * False selects the State without opening its briefing: the place becomes
+     * the selection (framed when `fit` asks), and the desktop panel's IMPACT
+     * BRIEF button is the door to the briefing (owner 2026-12-03). Omitted or
+     * true opens the briefing. Read after the guard at completion, so a getter
+     * can answer for the current shell.
+     */
+    open?: boolean;
   } = {}
-): Promise<void> {
+): Promise<number | undefined> {
+  // The words of a selection that failed, where a briefing was never asked for.
+  const notSelected = 'The State could not be selected right now. Try again in a moment.';
   let feature: Feature | undefined;
   try {
     // Shared, page-lifetime transport (DDM-P14-T06): this opener never had a
@@ -178,13 +192,14 @@ export async function openStateBriefing(
     // Place studio, or another reader already made for the same bundled
     // file. `fc.features.find` below is read-only, so sharing the reference
     // is safe.
-    const fc = (await fetchSharedJsonWithBudget(
+    const fc = await fetchSharedJsonWithBudget(
       US_STATES_SHARED_KEY,
       BOOT_URLS.usStatesLocal,
       null,
       new AbortController().signal,
-      FETCH_TIMEOUT_MS
-    )) as FeatureCollection;
+      FETCH_TIMEOUT_MS,
+      parseUsStates
+    );
     const wanted = stusps.toUpperCase();
     feature = fc.features.find((f) => {
       const code = f.properties?.STUSPS;
@@ -192,9 +207,16 @@ export async function openStateBriefing(
     });
   } catch (err) {
     console.warn('[briefing] state boundaries fetch failed.', err);
-    showToast('The impact briefing could not load the state boundaries.');
+    // A person who has moved on since the open began is owed no toast for it.
+    if (!opts.guard || opts.guard()) {
+      showToast(
+        opts.open === false ? notSelected : 'The impact briefing could not load the state boundaries.'
+      );
+    }
     return;
   }
+
+  if (opts.guard && !opts.guard()) return;
 
   if (!feature) {
     console.warn(`[briefing] unknown state code "${stusps}".`);
@@ -202,23 +224,37 @@ export async function openStateBriefing(
     return;
   }
 
-  if (opts.guard && !opts.guard()) return;
-
   const bbox = geometryBboxAcrossAntimeridian(feature.geometry);
-  // Dynamic import: point-in-polygon is briefing-cluster code the activation
-  // gate keeps out of the eager bundle. A failed chunk load falls back to the
-  // box centre so the briefing (and its toast fallback) still opens.
-  const lngLat = bbox
-    ? await import('../util/point-in-polygon').then(
-        (m) => m.representativePoint(feature.geometry, bbox),
-        () => bboxCenter(bbox)
-      )
-    : { lng: 0, lat: 0 };
+  let lngLat: BoundarySelectionContext['lngLat'];
+  try {
+    if (!bbox) throw new Error('Missing State boundary bounds.');
+    // Both selection and the briefing can read point sources at this location.
+    // Keep the helper lazy and require a verified point before creating either.
+    const { representativePoint } = await import('../util/point-in-polygon');
+    const point = representativePoint(feature.geometry, bbox);
+    if (!point) throw new Error('No interior point in the State boundary.');
+    lngLat = point;
+  } catch (err) {
+    if (!opts.guard || opts.guard()) {
+      console.warn('[briefing] State interior point could not be resolved.', err);
+      showToast(
+        opts.open === false ? notSelected : 'The impact briefing could not locate a point inside the state.'
+      );
+    }
+    return;
+  }
   let buildBoundaryContext: typeof import('../impact/context').buildBoundaryContext;
   try {
     ({ buildBoundaryContext } = await import('../impact/context'));
   } catch {
     if (!opts.guard || opts.guard()) {
+      // A select-only call asked for no briefing, so no briefing window answers
+      // its failure: it fails as any selection fails, with nothing selected and
+      // the camera where it was.
+      if (opts.open === false) {
+        showToast(notSelected);
+        return;
+      }
       const name = feature.properties?.NAME;
       // This fallback fires only when the `../impact/context` module itself
       // fails to load, not from a missing STUSPS: `feature` was just found
@@ -238,7 +274,8 @@ export async function openStateBriefing(
             : stusps.toUpperCase(),
         properties: feature.properties ?? null,
         lngLat,
-        ...(bbox ? { bbox, serviceBbox: bbox } : {}),
+        bbox,
+        serviceBbox: bbox,
         regionKey: getCurrentRegion(),
         containing
       };
@@ -247,18 +284,22 @@ export async function openStateBriefing(
     return;
   }
   if (opts.guard && !opts.guard()) return;
+  const panelWillOpen = opts.open !== false;
 
-  // Every open here puts the impact panel over the map (a search pick, the
-  // deep link and the region-briefing trigger all open it), so the camera pad
-  // always reserves the panel's side. Mobile full panels leave the map
-  // visible, so every requested fit still frames the selected geometry behind
-  // the glass surface.
-  if (opts.fit && bbox) {
-    const padding = briefingCameraPadding(true);
+  // An open puts the impact panel over the map (the deep link, a search pick
+  // off the desktop panel and the briefing trigger), so the camera pad reserves
+  // the panel's side. Mobile full panels leave the map visible, so a requested
+  // fit still frames the selected geometry behind the glass surface. A
+  // select-only call (`open: false`, the desktop panel) opens no panel and
+  // reserves nothing for one.
+  if (opts.fit) {
+    const padding = briefingCameraPadding(panelWillOpen);
     map.fitBounds(bboxToContinuousBounds(bbox), {
       padding: opts.padding ? opts.padding(padding) : padding
     });
   }
+
+  if (opts.guard && !opts.guard()) return;
 
   const rawContext = buildBoundaryContext(
     'state',
@@ -266,8 +307,12 @@ export async function openStateBriefing(
     feature.geometry,
     lngLat
   );
-  const context = bbox
-    ? { ...rawContext, bbox, pointInsidePlace: true, placeGeometry: feature.geometry }
-    : rawContext;
-  openImpactPanel(context);
+  const context = { ...rawContext, bbox, pointInsidePlace: true, placeGeometry: feature.geometry };
+  if (!panelWillOpen) {
+    // This State selection has no rendered feature id to replace the prior highlight.
+    clearEmphasis(map);
+    setPlaceSelection({ label: context.title, context });
+    return;
+  }
+  return openImpactPanel(context);
 }

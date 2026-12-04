@@ -73,7 +73,7 @@ test.describe('the mobile hazard rail (390x844)', () => {
         controls.map((control) => control.getAttribute('data-preset'))
       )
     ).toEqual(['hazard-enso', 'hazard-fire', 'hazard-drought', 'hazard-heat']);
-    await expect(buttons.nth(0)).toHaveAccessibleName(/El Nino.*ENSO/i);
+    await expect(buttons.nth(0)).toHaveAccessibleName(/El Niño.*ENSO/i);
     await expect(buttons.nth(1)).toHaveAccessibleName(/wildfire/i);
     await expect(buttons.nth(2)).toHaveAccessibleName(/drought/i);
     await expect(buttons.nth(3)).toHaveAccessibleName(/heat/i);

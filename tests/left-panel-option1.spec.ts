@@ -14,8 +14,8 @@ test.describe('D-0.7.0-067 contextual time rail', () => {
         '.shell-when',
         '.shell-minimap-map',
         '.shell-minimap-popover-wrap',
-        '#shell-region-host',
-        '#shell-refine-host'
+        '#shell-refine-host',
+        '#shell-region-host'
       ].map((selector) => children.findIndex((child) => child.matches(selector)));
     });
     expect(shellOrder.every((index) => index >= 0)).toBe(true);
@@ -68,35 +68,30 @@ test.describe('D-0.7.0-067 contextual time rail', () => {
     await expect(page.locator('#brief-full-report-link')).toHaveCount(0);
     const door = page.locator('#shell-region-host #region-briefing-btn');
     await expect(door).toBeVisible();
-    // The door carries the name on its own line, over its two words (R2).
-    await expect(door.locator('.region-briefing-place')).toHaveText('Oregon');
-    await expect(door.locator('.region-briefing-action')).toHaveText('Open briefing');
-    await expect(door).toHaveAccessibleName('Open briefing for Oregon');
-
-    // A search pick asks for the place, so its briefing opens at once on
-    // every shell (owner 2026-11-13); the door stays the way back to it.
+    await expect(door).toHaveText('IMPACT BRIEF');
+    await expect(door).toHaveAccessibleName(/^Impact brief: Oregon\b/);
     const panel = page.locator('#impact-panel');
+    await expect(panel).toBeHidden();
+    await door.click();
     await expect(panel).toBeVisible();
     await expect(panel.locator('.impact-panel-title')).toHaveText('Oregon');
     // "Back to map" closes the window and keeps the place selected and lit
     // (owner, 2026-11-13), so its briefing door stays the way back. The
-    // search result that opened it is gone, so the stable Brief search
-    // receives keyboard focus.
+    // briefing button receives keyboard focus.
     await panel.locator('.impact-panel-close').click();
     await expect(panel).toBeHidden();
     await expect(page.locator('#brief-selection-summary')).toHaveJSProperty('hidden', false);
     await expect(door).toBeVisible();
     await expect(page.locator('#app')).toHaveAttribute('data-place-selected', '');
-    await expect(search).toBeFocused();
-    await search.fill('oregon');
-    await page.locator('#brief-search [data-search-kind="place"][data-search-id="OR"]').click();
+    await expect(door).toBeFocused();
+    await door.click();
     await expect(panel).toBeVisible();
     await expect(panel.locator('.impact-panel-close')).toBeFocused();
     await page.keyboard.press('Escape');
     await expect(panel).toBeHidden();
     await expect(page.locator('#brief-selection-summary')).toHaveJSProperty('hidden', false);
     await expect(page.locator('#app')).toHaveAttribute('data-place-selected', '');
-    await expect(search).toBeFocused();
+    await expect(door).toBeFocused();
   });
 
   test('the date line is the Console column foot and steps aside in Brief', async ({ page }) => {

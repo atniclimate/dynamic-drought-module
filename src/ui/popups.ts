@@ -15,6 +15,7 @@ import { fetchHydrometDaily, hydrometStationValue } from '../util/hydromet';
 import type { HydrometSeries } from '../util/hydromet';
 import { escapeHtml } from '../util/escape';
 import { formatStationNumber } from '../util/station-format';
+import { parseSpcMoment } from '../util/spc-time';
 import type { PlaceConditions } from './popup-conditions';
 import type {
   ChartDetail,
@@ -504,19 +505,9 @@ export function buildTreatyPopupModel(
 function spcClock(label: 'From' | 'Until', value: unknown): PopupClock | null {
   const text = typeof value === 'string' ? value : typeof value === 'number' && Number.isFinite(value) ? String(value) : null;
   if (text === null || text.trim() === '') return null;
-  const m = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})$/.exec(text);
-  if (m) {
-    const [year, month, day, hour, minute] = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5])];
-    const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
-    const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
-    if (year >= 1000 && days !== undefined && day >= 1 && day <= days && hour <= 23 && minute <= 59) {
-      return {
-        kind: 'point',
-        meaning: 'valid',
-        label,
-        at: { precision: 'instant', at: Date.UTC(year, month - 1, day, hour, minute), zone: 'UTC' }
-      };
-    }
+  const at = parseSpcMoment(text);
+  if (at !== null) {
+    return { kind: 'point', meaning: 'valid', label, at: { precision: 'instant', at, zone: 'UTC' } };
   }
   return { kind: 'point', meaning: 'valid', label, at: { precision: 'supplied', text, explanation: SUPPLIED_TIME_EXPLANATION } };
 }

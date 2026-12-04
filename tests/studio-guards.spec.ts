@@ -44,14 +44,24 @@ const STATE_COLLECTION: FeatureCollection = {
   ]
 };
 
-async function stubStateGeometry(page: Page): Promise<void> {
-  await page.route('**/data/us-states.geojson', (route) =>
-    route.fulfill({
+async function stubStateGeometry(page: Page, gate?: Promise<void>): Promise<void> {
+  await page.route('**/data/us-states.geojson', async (route) => {
+    await gate;
+    await route.fulfill({
       status: 200,
       contentType: 'application/geo+json',
       body: JSON.stringify(STATE_COLLECTION)
-    })
-  );
+    });
+  });
+}
+
+async function holdStateGeometry(page: Page): Promise<() => void> {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await stubStateGeometry(page, gate);
+  return release;
 }
 
 async function framedApp(page: Page, studio: 'place' | 'layers'): Promise<Frame> {
@@ -245,6 +255,54 @@ test.describe('studio route guards', () => {
       expect(chunkAttempts).toBeGreaterThanOrEqual(2);
     });
   }
+
+  test('opening LAYERS holds a map-first select until the return to the map', async ({
+    page
+  }) => {
+    const releaseBoundary = await holdStateGeometry(page);
+    const studio = page.locator(LAYERS_ROOT);
+    const panel = page.locator('#impact-panel');
+
+    try {
+      await gotoApp(page, '?view=brief&layers=places&select=state:WA', { bootIdle: false });
+      await expect(page.locator('html')).toHaveAttribute('data-ddm-boot', 'booting');
+      await page.locator('#layers-studio-entry').click();
+      await expect(studio).toBeVisible();
+    } finally {
+      releaseBoundary();
+    }
+
+    await expect(page.locator('html')).toHaveAttribute('data-ddm-boot', 'idle');
+    await expect(page.locator('#brief-place-name')).not.toHaveText('Washington');
+    await expect(panel).toHaveCount(0);
+
+    await studio.getByRole('button', { name: 'Back to map' }).click();
+    await expect(studio).toHaveCount(0);
+    await expect(panel).toBeVisible();
+    await expect(panel.locator('.impact-panel-title')).toHaveText('Washington');
+  });
+
+  test('returning from LAYERS preserves a newer map place pick still waiting for geometry', async ({
+    page
+  }) => {
+    const releaseBoundary = await holdStateGeometry(page);
+    const studio = page.locator(LAYERS_ROOT);
+
+    try {
+      await gotoApp(page, '?select=state:WA', { bootIdle: false });
+      await page.locator('#brief-search [data-ddm-search]').fill('oregon');
+      await page.locator('#brief-search [data-search-kind="place"][data-search-id="OR"]').click();
+      await page.locator('#layers-studio-entry').click();
+      await studio.getByRole('button', { name: 'Back to map' }).click();
+      await expect(studio).toHaveCount(0);
+    } finally {
+      releaseBoundary();
+    }
+
+    await expect(page.locator('#brief-place-name')).toHaveText('Oregon');
+    await expect(page.locator('html')).toHaveAttribute('data-ddm-boot', 'idle');
+    await expect(page.locator('#impact-panel')).toHaveCount(0);
+  });
 
   test('a newer select navigation replaces the command held behind LAYERS', async ({
     page

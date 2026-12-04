@@ -310,7 +310,7 @@ test('index link: a read draws the snapshot value on the issuer thresholds, from
   assert.equal(link.dateLine, claimDateLine(claim));
   // The statement is built from the typed reading: the snapshot's own season, year and value.
   const value = signedIndex(latest.anom);
-  assert.match(link.statement, /^(?:El Nino|La Nina|Neutral) conditions: RONI [+-]?\d+\.\d\d \([A-Z]{3} \d{4}(?:, preliminary)?\)$/);
+  assert.match(link.statement, /^(?:El Niño|La Niña|Neutral) conditions: RONI [+-]?\d+\.\d\d \([A-Z]{3} \d{4}(?:, preliminary)?\)$/);
   assert.ok(link.statement.includes(`RONI ${value} (${latest.seas} ${latest.year}`), link.statement);
   assert.equal(link.statement.includes('preliminary'), latest.preliminary === true);
   assert.match(link.figure, /class="ddm-gauge ddm-gauge-index" data-gauge-state="read"/);

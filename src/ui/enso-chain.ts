@@ -32,8 +32,11 @@
  *             place's briefing;
  *   place     the Place studio (`studio=place`), when no place is chosen.
  *
- * WHERE IT SITS. On the desktop shell it is a panel of the sidebar, above
- * the ocean and atmosphere controls. On the phone shell it is the content of
+ * WHERE IT SITS. In ENSO on the desktop panel it sits in DETAIL, the glass
+ * flyout the ocean box opens (src/ui/ocean-box.ts). In an embed, with the
+ * panel collapsed, or where a custom layer set draws the ocean surface in
+ * another mode, it is a panel of the sidebar, above the ocean and atmosphere
+ * controls. On the phone shell it is the content of
  * the sheet behind its own door, Guide, which this module seats in the
  * right-edge column's panel group for as long as the chain exists
  * (src/ui/edge-column.ts `seatEdgeControl`). The sheet stays closed until
@@ -78,7 +81,7 @@ import { briefingSourcePolicy, sourceMayRun } from '../impact/source-policy';
 import type { BoundarySelectionContext } from '../impact/types';
 import { requestEnsoFlowKind } from '../layers/enso-flow';
 import { fitOcean } from '../map/camera-fit';
-import { requestCluster, requestHorizon, requestOcean } from '../state/cluster-service';
+import { onCommittedSnapshotChange, requestCluster, requestHorizon, requestOcean } from '../state/cluster-service';
 import { clearOceanFraming } from '../state/cluster-store';
 import { getPlaceSelection, onPlaceSelectionChange } from '../state/place-selection';
 import type { PlaceSelection } from '../state/place-selection';
@@ -100,6 +103,9 @@ import {
 import type { EnsoChainAction, EnsoRead, JetRead, PlaceRead } from './enso-chain-model';
 import { renderEvidenceChain } from './evidence-chain';
 import { openImpactPanel, openTechnicalInformation } from './impact-panel';
+import { onDesktopPanelChange } from './desktop-shell';
+import { closeOpenFlyout } from './flyout';
+import { closeEnsoDetail, ENSO_DETAIL_BUTTON_ID, ENSO_DETAIL_ID, oceanBoxActive } from './ocean-box';
 import {
   getSheetDetent,
   isSheetActive,
@@ -455,7 +461,7 @@ function press(action: EnsoChainAction): void {
         afterMove(map, () => {
           if (held === state) window.dispatchEvent(new CustomEvent(FEATURE_DOOR_EVENT, { detail: 'nino34' }));
         });
-        say('Framing the map on the Pacific. The boxed region is the Nino 3.4 region the index is computed from.');
+        say('Framing the map on the Pacific. The boxed region is the Niño 3.4 region the index is computed from.');
       }
       return;
     case 'jet':
@@ -495,8 +501,10 @@ function onPanelClick(event: Event): void {
   if (!control || !held?.panel.contains(control)) return;
   if (control.dataset['ensoDoor'] === 'technical') {
     // On a phone the pressed control leaves with the guide, so the Guide
-    // door is the opener that focus returns to when the section closes.
-    const opener = held.guideOpen ? held.door : control;
+    // door is the opener that focus returns to when the section closes. In
+    // DETAIL the pressed control leaves with the flyout, so its button is.
+    const detailDoor = control.closest(`#${ENSO_DETAIL_ID}`) ? document.getElementById(ENSO_DETAIL_BUTTON_ID) : null;
+    const opener = held.guideOpen ? held.door : (detailDoor ?? control);
     standDown(() => openTechnicalInformation(opener));
     return;
   }
@@ -509,18 +517,24 @@ function onPanelClick(event: Event): void {
 // ---------------------------------------------------------------------------
 
 /**
- * Hand the phone sheet to another surface: the guide closes, `then` opens
- * what replaces it, and focus that was on a control of the guide moves to
+ * Hand the screen to another surface (a briefing, a studio, Technical
+ * information). On the phone the guide closes; on the desktop DETAIL closes;
+ * in an embed or with the panel collapsed
+ * neither is open and the panel stays where it is. Then `then` opens what
+ * replaces it. On the phone, focus that was on a control of the guide moves to
  * `focusId` when that control is on screen, else to the Guide door, so it
  * never falls to the page body with the hidden panel. `then` may take focus
- * itself (a studio, a report at full); that is left alone. Outside the phone
- * shell the panel stays where it is and only `then` runs.
+ * itself (a studio, a report at full); that is left alone.
  */
 function standDown(then: () => void, focusId?: string): void {
   const state = held;
   if (!state) return;
   const inGuide = state.guideOpen && state.panel.contains(document.activeElement);
   closeGuide(false);
+  // On the desktop the chain is read in DETAIL, which closes before what
+  // replaces it opens (a briefing, a studio, Technical information).
+  closeEnsoDetail();
+  closeOpenFlyout();
   then();
   if (!inGuide || held !== state) return;
   const active = document.activeElement;
@@ -650,6 +664,32 @@ function buildDoor(): HTMLButtonElement {
 // Mounting
 // ---------------------------------------------------------------------------
 
+/**
+ * Seat the chain's one node. While the map is in ENSO and the desktop panel
+ * is showing it sits in DETAIL's body (the flyout the ocean box's DETAIL
+ * button opens, owner 2026-12-03) and no longer in the panel; everywhere else
+ * (the phone's Guide sheet, an embed, a collapsed panel, a custom layer set
+ * that draws the ocean surface in another mode) it keeps its seat in the
+ * sidebar, above the ocean and atmosphere controls. Moving the node keeps its
+ * listeners and its on-screen watch.
+ */
+function seatPanel(panel: HTMLElement, scroll: HTMLElement): void {
+  const detail = oceanBoxActive() ? document.getElementById(ENSO_DETAIL_ID) : null;
+  if (detail) {
+    if (panel.parentElement !== detail) detail.append(panel);
+    return;
+  }
+  if (panel.parentElement === scroll) return;
+  const anchor = document.getElementById('brief-display');
+  if (anchor?.parentElement === scroll) anchor.after(panel);
+  else scroll.append(panel);
+}
+
+/** Tell the ocean box whether there is a chain for DETAIL to hold. */
+function announceChain(mounted: boolean): void {
+  window.dispatchEvent(new CustomEvent('ddm:enso-chain', { detail: { mounted } }));
+}
+
 /** The loader hands over the frame date the layer announced (no replay exists for it). */
 export function setEnsoChainFrameDate(date: string | null): void {
   if (!held || held.frameDate === date) return;
@@ -682,10 +722,7 @@ export function mountEnsoChain(map: maplibregl.Map, frameDate: string | null): v
   live.className = 'sr-only';
   live.setAttribute('aria-live', 'polite');
   panel.append(body, live);
-  // Above the ocean and atmosphere controls, which follow this seat in the page.
-  const anchor = document.getElementById('brief-display');
-  if (anchor?.parentElement === scroll) anchor.after(panel);
-  else scroll.append(panel);
+  seatPanel(panel, scroll);
 
   const door = buildDoor();
   const state: Held = {
@@ -757,8 +794,12 @@ export function mountEnsoChain(map: maplibregl.Map, frameDate: string | null): v
   state.offs.push(() => shell.disconnect());
   // The door rides the column's panel group, under the four doors, on phones only.
   state.offs.push(seatEdgeControl(door, { group: 'panels', order: 20 }));
+  // The seat follows the box: a width change, a collapse, an embed left or a change of mode re-seats the node.
+  const reseat = (): void => seatPanel(panel, scroll);
+  state.offs.push(onDesktopPanelChange(reseat), onCommittedSnapshotChange(reseat));
 
   paint();
+  announceChain(true);
   readIndex(state);
   setPlace(state, getPlaceSelection());
   // The overlay answers with what it is drawing now.
@@ -777,6 +818,7 @@ export function unmountEnsoChain(): void {
   for (const off of state.offs) off();
   state.door.remove();
   state.panel.remove();
+  announceChain(false);
   // The sheet was showing the guide and nothing else: it goes with it.
   if (showing && isSheetActive() && getSheetDetent() !== 'closed') setSheetDetent('closed');
 }

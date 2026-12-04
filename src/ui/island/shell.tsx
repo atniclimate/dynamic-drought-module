@@ -2,8 +2,10 @@
  * The S4 main-screen shell island (the S4 design record sections 2-3;
  * D-0.7.0-042/052/074; ADR 0002: new UI surfaces are Preact islands).
  *
- * Shared desktop order: hazard, time horizon, regional navigation, and place
- * search, whose results fill the band under it. Variable view details follow.
+ * Shared desktop order: hazard, time horizon, the minimap, then the place
+ * boxes: the search above the location drop-down. The search's results open
+ * as a flyout over the map beside the panel, never in it. Variable view
+ * details follow.
  * The map's top-right column holds, top to bottom and in every view, Reset,
  * Layer, Place, SAT, Help and Share. The Fire 3D stack (the 3D Fire view
  * button, its ground switches and the 3D information disclosure) is a
@@ -70,13 +72,20 @@ import {
   studioOwnsScreen
 } from '../../state/studio-route';
 import { setPlaceReturnDisplayCommand } from '../../state/place-return';
+import { DESKTOP_SEATS_EVENT, desktopShellEligible } from '../desktop-shell';
 import { onTimeBarSpecChange } from '../time-bar';
 import { Fire3DControl } from './fire3d-control';
 import { Minimap } from './minimap';
 import { TimeCompact } from './time-popover';
 import { wireShellPopover } from './popover-discipline';
 
+// The desktop breakpoint, typed here as a literal: tests/fire3d-phone.test.mjs
+// reads it from this file and holds it equal to SIDEBAR_DESKTOP_QUERY
+// (src/state/url.ts), which `desktopShellEligible` tests.
 const DESKTOP_SHELL_QUERY = '(min-width: 721px)';
+
+/** The views a seat applies to. The desktop shell serves Brief and Console. */
+type ShellSeatViews = 'brief' | 'console' | 'both';
 
 const SHELL_REHOST_SEATS = [
   {
@@ -84,19 +93,33 @@ const SHELL_REHOST_SEATS = [
     nodeId: 'conditions-strip',
     homeId: 'conditions-strip-home',
     hostId: 'conditions-strip-dock',
-    onMap: true
+    onMap: true,
+    views: 'brief'
   },
   {
+    // The location drop-down, the briefing door and the readings: one node, under the search in both views.
     nodeId: 'panel-region',
     homeId: 'panel-region-home',
     hostId: 'shell-region-host',
-    onMap: false
+    onMap: false,
+    views: 'both'
   },
   {
     nodeId: 'brief-head',
     homeId: 'brief-head-home',
     hostId: 'shell-refine-host',
-    onMap: false
+    onMap: false,
+    views: 'brief'
+  },
+  {
+    // Console's search is the Layers catalog's own box, seated above the
+    // drop-down as Brief's is (owner 2026-12-03). The two tenants of the
+    // search host exclude each other by view.
+    nodeId: 'catalog-search',
+    homeId: 'catalog-search-home',
+    hostId: 'shell-refine-host',
+    onMap: false,
+    views: 'console'
   }
 ] as const;
 
@@ -105,34 +128,38 @@ interface ShellRehostSeat {
   readonly home: HTMLElement;
   readonly host: HTMLElement;
   readonly onMap: boolean;
+  readonly views: ShellSeatViews;
 }
 
-function shellRehostSeats(): readonly ShellRehostSeat[] | null {
+/** The seats whose markup is all there: one that is missing leaves the others working. */
+function shellRehostSeats(): readonly ShellRehostSeat[] {
   const seats: ShellRehostSeat[] = [];
   for (const ids of SHELL_REHOST_SEATS) {
     const node = document.getElementById(ids.nodeId);
     const home = document.getElementById(ids.homeId);
     const host = document.getElementById(ids.hostId);
-    if (!node || !home || !host) return null;
-    seats.push({ node, home, host, onMap: ids.onMap });
+    if (node && home && host) seats.push({ node, home, host, onMap: ids.onMap, views: ids.views });
   }
   return seats;
 }
 
 /**
- * Seat the existing region and Brief-head nodes inside the ordered
- * desktop Brief shell, and park its condition readout, unseen, in the
- * floating window's dock, where it keeps computing the Key chip's lead
- * reading. No surface is cloned or rewired: moving each node preserves
- * its island root, controls, listeners, and live state. Every ineligible
- * presentation returns all three nodes to static HTML homes.
+ * Seat the existing place controls inside the ordered desktop shell, in
+ * Brief and in Console: the search (the Brief head in Brief, the catalog's
+ * box in Console) above the region panel. In Brief the condition readout is
+ * parked, unseen, in the floating window's dock, where it keeps computing
+ * the Key chip's lead reading. No surface is cloned or rewired: moving each
+ * node preserves its island root, controls, listeners, and live state. Every
+ * ineligible presentation returns every node to its static HTML home. The
+ * eligibility is `desktopShellEligible`, the test `desktopPanelShowing`
+ * builds on, and `DESKTOP_SEATS_EVENT` tells its listeners when nodes moved.
  */
-function useDesktopBriefRehost(): void {
+function useDesktopShellRehost(): void {
   useLayoutEffect(() => {
     const app = document.getElementById('app');
     const widthQuery = window.matchMedia(DESKTOP_SHELL_QUERY);
     const seats = shellRehostSeats();
-    if (!app || !seats) return;
+    if (!app || seats.length === 0) return;
 
     // A media-query restyle can hide the old host before its change callback
     // runs. Chromium then moves focus to the document body, so reading only
@@ -170,23 +197,25 @@ function useDesktopBriefRehost(): void {
         seats.some(({ node }) => node.contains(lastRehostFocus))
           ? lastRehostFocus
           : null);
-      const briefShell =
-        seats.every(({ node, home, host }) =>
-          node.isConnected && home.isConnected && host.isConnected
-        ) &&
-        widthQuery.matches &&
-        app.classList.contains('view-brief') &&
-        !app.classList.contains('embed');
-      const useShell = briefShell && !app.classList.contains('sidebar-collapsed');
+      const eligible = desktopShellEligible();
+      const view: 'brief' | 'console' = app.classList.contains('view-brief') ? 'brief' : 'console';
+      const collapsed = app.classList.contains('sidebar-collapsed');
+      let moved = false;
 
-      for (const { node, home, host, onMap } of seats) {
-        if (onMap ? briefShell : useShell) {
-          if (node.parentElement !== host) host.appendChild(node);
+      for (const { node, home, host, onMap, views } of seats) {
+        const usable = node.isConnected && home.isConnected && host.isConnected;
+        const viewOk = views === 'both' || views === view;
+        if (eligible && usable && viewOk && (onMap || !collapsed)) {
+          if (node.parentElement !== host) {
+            host.appendChild(node);
+            moved = true;
+          }
         } else if (
           node.parentElement !== home.parentElement ||
           node.previousElementSibling !== home
         ) {
           home.insertAdjacentElement('afterend', node);
+          moved = true;
         }
       }
 
@@ -198,10 +227,12 @@ function useDesktopBriefRehost(): void {
       ) {
         focused.focus({ preventScroll: true });
       }
+      // Whoever asks `desktopPanelShowing` asks again now that the nodes are where they are.
+      if (moved) window.dispatchEvent(new Event(DESKTOP_SEATS_EVENT));
     };
 
     const observer = new MutationObserver(sync);
-    observer.observe(app, { attributes: true, attributeFilter: ['class'] });
+    observer.observe(app, { attributes: true, attributeFilter: ['class', 'data-sheet-detent'] });
     widthQuery.addEventListener('change', sync);
     sync();
 
@@ -212,6 +243,7 @@ function useDesktopBriefRehost(): void {
       for (const { node, home } of seats) {
         if (home.isConnected) home.insertAdjacentElement('afterend', node);
       }
+      window.dispatchEvent(new Event(DESKTOP_SEATS_EVENT));
     };
   }, []);
 }
@@ -333,7 +365,7 @@ function MinimapPopover({
 }
 
 function Shell({ map, snap, framing, onMinimapNoteChange }: ShellProps) {
-  useDesktopBriefRehost();
+  useDesktopShellRehost();
 
   // The sticky horizon row sits under the sticky mode row, so it needs that
   // row's live height (font load, touch floor, text zoom); the column's
@@ -445,7 +477,7 @@ function Shell({ map, snap, framing, onMinimapNoteChange }: ShellProps) {
               // (and contains the visible label, per WCAG label-in-name).
               aria-label={
                 key === 'enso'
-                  ? 'El Nino / Southern Oscillation (ENSO)'
+                  ? 'El Niño / Southern Oscillation (ENSO)'
                   : undefined
               }
               onClick={() => chooseCluster(key)}
@@ -513,8 +545,10 @@ function Shell({ map, snap, framing, onMinimapNoteChange }: ShellProps) {
         metricContext={snapshot.selectedHazard}
         horizon={snapshot.horizon}
       />
+      {/* The place boxes: the search, then the location drop-down under it
+          (owner 2026-12-03). DOM order, so Tab order matches what is seen. */}
+      <div class="shell-rehost" id="shell-refine-host" />
       <div class="shell-rehost" id="shell-region-host" />
-      <div class="shell-rehost shell-search-host" id="shell-refine-host" />
     </div>
   );
 }

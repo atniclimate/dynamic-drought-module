@@ -263,7 +263,7 @@ test.describe('U7 British Columbia basin drought display', () => {
     await expect(layerPill(page, outsideSurface)).toHaveText('live');
     await expect(layerCheckbox(page, 'usdm')).not.toBeChecked();
     await expect(panel).toBeHidden();
-    await expect(page.locator('#region-briefing-btn')).toBeHidden();
+    await expect(page.locator('#region-briefing-btn')).toHaveAccessibleName(/^Impact brief: British Columbia\b/);
     await page.waitForTimeout(500);
     expect(briefingResourceRequests).toHaveLength(resourceRequestsBeforeSwitch);
 

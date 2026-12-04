@@ -172,15 +172,13 @@ test.describe('U1 the two doors (view mode)', () => {
       releaseBoundary();
     }
 
-    // A search pick opens its briefing (owner 2026-11-13), so the
-    // newest-intent contract reads: the user's pick opens, and the held
-    // deep-link open YIELDS entirely (no Washington panel ever).
+    // The search selection supersedes the held Washington briefing intent.
     await expect(page.locator('#brief-place-name')).toHaveText('Oregon', {
       timeout: 15_000
     });
-    await expect(page.locator('#impact-panel.open')).toBeVisible();
-    await expect(page.locator('#impact-panel-title')).toHaveText('Oregon');
     await expect(page.locator('html')).toHaveAttribute('data-ddm-boot', 'idle');
+    await expect(page.locator('#impact-panel')).toBeHidden();
+    await page.locator('#region-briefing-btn').click();
     await expect(page.locator('#impact-panel-title')).toHaveText('Oregon');
     await expect(page.locator('#brief-place-name')).toHaveText('Oregon');
   });

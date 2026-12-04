@@ -29,15 +29,7 @@
 <body class="app-body">
   <div id="app" class="app-shell">
     <script id="ddm-sidebar-boot">
-      /* D1 M7 (DDM-P10-T07, DR-139): apply the URL's chrome before the
-         sidebar below is parsed, so an embed or a desktop sidebar=closed boot
-         never paints an open column while the application module loads. A
-         classic inline script on purpose: a module script is deferred to
-         after parsing, which is the very frame this has to beat. The grammar
-         mirrors src/state/url.ts (parseEmbedParam, parseSidebarParam,
-         SIDEBAR_DESKTOP_QUERY); tests/precedence.spec.ts pins the two
-         together. The runtime (src/ui/sidebar.ts) applies the same state
-         again at boot, so a failure here only costs the early frame. */
+      /* Apply URL chrome before first paint. Keep the grammar in sync with src/state/url.ts. */
       (function () {
         try {
           var app = document.getElementById('app');
@@ -128,9 +120,11 @@
              is demoted into this description with its detail behind disclosure. -->
         <section class="panel brief-display" id="brief-display" aria-label="Refine the view" hidden>
           <!-- DisplaySummary owns the live summary in the shell; do not duplicate it here. -->
-          <!-- The chosen place's name, announced and not drawn: the one
-               briefing door (#region-briefing-btn, the region row's, in
-               Brief and Console alike) shows it. -->
+          <!-- The chosen place's name, announced and not drawn here. The
+               desktop panel's IMPACT BRIEF button (#region-briefing-btn)
+               carries it in its accessible name; where that panel is not
+               showing (the phone, an embed, a collapsed panel) the same
+               button draws it. -->
           <div class="brief-selection-summary" id="brief-selection-summary" hidden>
             <p class="brief-place-context sr-only" id="brief-place-context" aria-live="polite" hidden>
               <span>Selected place</span>
@@ -167,11 +161,13 @@
         </section>
 
         <!-- Stable fallback seat for the one region radiogroup. Its desktop
-             Brief shell host never clones or rebuilds these controls. -->
+             shell host (Brief and Console) never clones or rebuilds these
+             controls. -->
         <span id="panel-region-home" hidden></span>
         <section class="panel" id="panel-region">
           <label class="panel-title sr-only" for="region-select">Jump to region</label>
           <select id="region-select" class="region-select" aria-label="Jump to region"></select>
+          <hr class="place-rule" />
         </section>
 
         <!-- Mobile seat for the same ENSO flow controls used by the desktop
@@ -193,7 +189,10 @@
           </div>
           <!-- The one search (U3d): mounted here by the island so the console
                catalog is searchable across places, Tribal land areas, and
-               layers. The Brief head reuses the same component. -->
+               layers. The Brief head reuses the same component. On the
+               desktop the shell seats this SAME node above the location
+               drop-down in Console; the marker is its way home. -->
+          <span id="catalog-search-home" hidden></span>
           <div id="catalog-search"></div>
           <div id="layer-toggles" class="layer-list"></div>
         </section>
@@ -301,15 +300,7 @@
              build is still a preview, and hard rule 8 keeps the embed a
              first-class surface rather than one that hides its own status. -->
         <span class="test-preview-badge">Test preview</span>
-        <!-- The desktop column's six fixed slots (owner, 2026-11-22: "reset,
-             layer, place, sat, help, share"; the seat table is
-             src/config/map-chrome.ts): 1 Reset, 2 Layer and 3 Place (the
-             studio pair in #map-studio-seat), 4 SAT, 5 Help with its drawer,
-             6 Share. On the desktop shell the stylesheet places each by
-             `data-map-slot` in a six-row grid, so every cell holds its seat in
-             Brief and Console alike. Share ships first and Reset second for
-             the embed's stack; outside an embed src/ui/edge-column.ts moves
-             Share after Help's seat, so Tab runs down the column as it reads. -->
+        <!-- In an embed, Share precedes Reset. Elsewhere, edge-column.ts matches DOM order to the seat table. -->
         <button id="share-btn" class="overlay-btn map-cell" data-map-slot="6" aria-label="Share: the link restores region or framing, layers, mode and horizon, not the map position or an open briefing" title="The link restores region or framing, layers, mode and horizon, not the map position or an open briefing">
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
           <span class="map-control-label">Share</span>
