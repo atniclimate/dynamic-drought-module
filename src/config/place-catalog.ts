@@ -10,6 +10,7 @@ import {
 import type { TribalCensusArea, TribalHeadquarters, TribalRosterArea } from '../state/tribal-roster';
 import type { TypedPlaceKind, TypedPlaceRef } from '../state/typed-place';
 import { fetchJsonWithBudget, fetchSharedJsonWithBudget, US_STATES_SHARED_KEY } from '../util/fetch';
+import { parseUsStates } from '../util/geojson-checks';
 
 export type PlaceTypeAvailability =
   | 'AVAILABLE'
@@ -453,7 +454,8 @@ async function loadStateEntries(signal: AbortSignal): Promise<readonly PlaceCata
     URLS.usStatesLocal,
     null,
     signal,
-    CATALOG_TIMEOUT_MS
+    CATALOG_TIMEOUT_MS,
+    parseUsStates
   )) as {
     readonly features?: readonly {
       readonly geometry?: unknown;

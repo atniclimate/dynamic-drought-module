@@ -5,6 +5,7 @@ import type { PlaceCatalogEntry } from '../config/place-catalog';
 import type { OceanKey } from '../config/oceans';
 import type { LayerStatus } from '../types/layer';
 import { fetchBufferedWithBudget, fetchSharedJsonWithBudget, US_STATES_SHARED_KEY } from '../util/fetch';
+import { parseUsStates } from '../util/geojson-checks';
 import { isChecked, checkedSnapshot, onCheckedChange } from '../ui/island/bridge';
 import {
   requestLayerOff,
@@ -412,7 +413,8 @@ async function resolveEmphasisTargets(
       URLS.usStatesLocal,
       null,
       signal,
-      EMPHASIS_TIMEOUT_MS
+      EMPHASIS_TIMEOUT_MS,
+      parseUsStates
     )) as {
       readonly features?: readonly {
         readonly properties?: Readonly<Record<string, unknown>>;

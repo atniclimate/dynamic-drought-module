@@ -5,14 +5,8 @@
  *
  * The map layer (`src/layers/nadm-drought.ts`) and the drought minimap
  * (`src/state/minimap-drought.ts`) share ONE transport through the
- * `'nadm-current'` key of `fetchSharedJsonWithBudget`, and each may evict
- * the fulfilled entry when it rejects the payload. Until 2026-09-03 each
- * carried its own validator, and the two disagreed at the edges: the layer
- * read an empty collection as "no data" while the minimap threw on it and
- * evicted the entry, so a payload one consumer had accepted was thrown away
- * by the other and fetched again. A shared key needs a shared verdict; this
- * module is that verdict, and the eviction rule on both sides is now "this
- * function threw", nothing else.
+ * `'nadm-current'` key. Validate during the transport so a malformed payload
+ * is evicted before either consumer sees it.
  *
  * The ring checks are the shared `src/util/geojson-checks.ts` (also the NWS
  * alert reader's); the layer's activation chunk is budgeted
@@ -21,6 +15,42 @@
  */
 
 import { hasPolygonCoordinates } from './geojson-checks';
+import { fetchSharedJsonWithBudget } from './fetch';
+import type { FeatureCollection } from 'geojson';
+
+export const NADM_CURRENT_SHARED_KEY = 'nadm-current';
+
+export function parseNadmArtifact(value: unknown): {
+  readonly collection: FeatureCollection;
+  readonly verdict: NadmCollectionVerdict;
+} {
+  const verdict = validateNadmCollection(value);
+  const collection = value as FeatureCollection;
+  if (verdict.kind === 'empty') return { collection, verdict };
+
+  let normalizedFeatures: FeatureCollection['features'] | undefined;
+  for (const [index, { properties, code }] of verdict.features.entries()) {
+    if (properties['DROUGHTCAT'] === code) continue;
+    normalizedFeatures ??= collection.features.slice();
+    normalizedFeatures[index] = {
+      ...collection.features[index],
+      properties: { ...properties, DROUGHTCAT: code }
+    };
+  }
+  return {
+    collection: normalizedFeatures ? { ...collection, features: normalizedFeatures } : collection,
+    verdict
+  };
+}
+
+export function fetchNadmArtifact(
+  url: string,
+  opts: RequestInit,
+  signal: AbortSignal,
+  timeoutMs: number,
+) {
+  return fetchSharedJsonWithBudget(NADM_CURRENT_SHARED_KEY, url, opts, signal, timeoutMs, parseNadmArtifact);
+}
 
 /** The consensus classes, upper-cased as the issuer publishes them. */
 export const NADM_CLASS_CODES = ['D0', 'D1', 'D2', 'D3', 'D4'] as const;

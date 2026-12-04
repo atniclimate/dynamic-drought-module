@@ -19,20 +19,19 @@ function isPosition(value: unknown): value is Position {
   );
 }
 
-function isRing(value: unknown): value is Position[] {
-  return Array.isArray(value) && value.length >= 4 && value.every(isPosition);
-}
-
-function isPolygonCoordinates(value: unknown): value is Position[][] {
-  return Array.isArray(value) && value.length > 0 && value.every(isRing);
-}
-
 /**
  * A Polygon or MultiPolygon whose rings each hold at least four finite
  * positions; nothing else. Ring closure is not checked. Read by the NADM
  * verdict, the minimap's NADM polygons and the NWS alert reader.
  */
-export function hasPolygonCoordinates(geometry: Record<string, unknown>): boolean {
+export function hasPolygonCoordinates(
+  geometry: Record<string, unknown>,
+  checkPosition: (value: unknown) => boolean = isPosition
+): boolean {
+  const isRing = (value: unknown) =>
+    Array.isArray(value) && value.length >= 4 && value.every(checkPosition);
+  const isPolygonCoordinates = (value: unknown) =>
+    Array.isArray(value) && value.length > 0 && value.every(isRing);
   const coordinates = geometry['coordinates'];
   if (geometry['type'] === 'Polygon') return isPolygonCoordinates(coordinates);
   return (
@@ -41,6 +40,10 @@ export function hasPolygonCoordinates(geometry: Record<string, unknown>): boolea
     coordinates.length > 0 &&
     coordinates.every(isPolygonCoordinates)
   );
+}
+
+function isStatePosition(value: unknown): boolean {
+  return isPosition(value) && value[1] >= -90 && value[1] <= 90;
 }
 
 /**
@@ -65,6 +68,27 @@ export function assertFeatureCollection(raw: unknown, label: string): FeatureCol
     throw new Error(`${label} response was not a GeoJSON FeatureCollection.`);
   }
   return raw as FeatureCollection;
+}
+
+/**
+ * Admit the bundled State outlines before sharing them across consumers.
+ * A reader can still reject a specific outline for its own geometry operation.
+ */
+export function parseUsStates(raw: unknown): FeatureCollection {
+  const collection = assertFeatureCollection(raw, 'US State outlines');
+  for (const feature of collection.features) {
+    const geometry = feature?.geometry;
+    if (
+      feature?.type !== 'Feature' ||
+      typeof feature.properties?.['STUSPS'] !== 'string' ||
+      typeof feature.properties?.['NAME'] !== 'string' ||
+      (geometry?.type !== 'Polygon' && geometry?.type !== 'MultiPolygon') ||
+      !hasPolygonCoordinates({ type: geometry.type, coordinates: geometry.coordinates }, isStatePosition)
+    ) {
+      throw new Error('US State outlines contain a malformed feature.');
+    }
+  }
+  return collection;
 }
 
 /**

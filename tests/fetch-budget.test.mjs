@@ -35,8 +35,43 @@ import {
   fetchJsonWithBudget,
   fetchSharedJsonWithBudget,
   isFetchTimeout,
-  sleepUnlessAborted
+  sleepUnlessAborted,
+  US_STATES_SHARED_KEY
 } from '../src/util/fetch.ts';
+import { parseUsStates } from '../src/util/geojson-checks.ts';
+
+test('the shared State reader retries malformed outlines and retains valid pole coordinates', async (t) => {
+  const outlines = (geometry) => ({
+    type: 'FeatureCollection',
+    features: [{
+      type: 'Feature', properties: { STUSPS: 'WA', NAME: 'Washington' },
+      geometry
+    }]
+  });
+  const polygon = (latitude) => [[[-182, -90], [-181, latitude], [-180, 90], [-182, -90]]];
+  let body = outlines({ type: 'Polygon', coordinates: [[]] });
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json(body));
+  const read = () => fetchSharedJsonWithBudget(
+    US_STATES_SHARED_KEY, '/states', null, new AbortController().signal, 1000, parseUsStates
+  );
+  const rejects = await Promise.allSettled([read(), read()]);
+  assert.deepEqual(rejects.map(({ status }) => status), ['rejected', 'rejected']);
+  assert.equal(fetch.mock.callCount(), 1);
+  body = outlines({ type: 'Polygon', coordinates: polygon(90.01) });
+  await assert.rejects(read(), /malformed feature/);
+  body = outlines({ type: 'MultiPolygon', coordinates: [polygon(0), polygon(-90.01)] });
+  await assert.rejects(read(), /malformed feature/);
+  body = outlines({ type: 'MultiPolygon', coordinates: [polygon(0)] });
+  const valid = await read();
+  assert.deepEqual(valid, body);
+  assert.equal(await read(), valid);
+  assert.equal(fetch.mock.callCount(), 4);
+});
+
+test('the State parser accepts an empty collection', () => {
+  const empty = { type: 'FeatureCollection', features: [] };
+  assert.equal(parseUsStates(empty), empty);
+});
 
 test('completed sleeps release their abort listeners', async () => {
   const controller = new AbortController();

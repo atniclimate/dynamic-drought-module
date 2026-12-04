@@ -1,8 +1,14 @@
 import { expect, test } from './offline-test';
 
-import { validateNadmSnapshot } from '../src/layers/nadm-drought';
+import type { Map as MapLibreMap } from 'maplibre-gl';
+import { activate, cancelActivation, validateNadmSnapshot } from '../src/layers/nadm-drought';
 import { deriveMinimapDroughtSnapshot } from '../src/state/minimap-drought';
+import { registry } from '../src/state/registry';
+import { timeline } from '../src/state/timeline';
+import { invalidateSharedJsonRequest, onSharedTransportSettled } from '../src/util/fetch';
 import {
+  fetchNadmArtifact,
+  NADM_CURRENT_SHARED_KEY,
   NadmCollectionError,
   validateNadmCollection
 } from '../src/util/nadm-collection';
@@ -11,14 +17,8 @@ import {
  * The focused NADM validator agreement (DR-052 follow-up, 2026-09-03).
  *
  * The map layer and the drought minimap share ONE transport through the
- * `'nadm-current'` key, and each may evict the fulfilled entry when it
- * rejects the payload. Before 2026-09-03 they validated separately and
- * disagreed at the edges (an empty collection: `no-data` to the layer, a
- * thrown eviction to the minimap), so a payload one had accepted was thrown
- * away by the other and fetched again. The rule now: both read the payload
- * through `validateNadmCollection`, and the eviction rule on both sides is
- * "that function threw". This spec pins the verdict and both consumers'
- * readings of it, case by case, with no browser.
+ * `'nadm-current'` key. The transport validates before sharing the artifact.
+ * This spec pins the verdict and both consumers' readings of it.
  */
 
 const RING = [
@@ -44,6 +44,53 @@ function feature(
 function collection(features: readonly unknown[]) {
   return { type: 'FeatureCollection', features };
 }
+
+test('map activation reports a malformed NADM response and leaves its replacement cached', async () => {
+  invalidateSharedJsonRequest(NADM_CURRENT_SHARED_KEY);
+  const layerKey = 'nadm-drought';
+  const previousStatus = registry.getStatus(layerKey);
+  const previousHorizon = timeline.horizon;
+  const previousFetch = globalThis.fetch;
+  let resolveReplacement!: (response: Response) => void;
+  const replacementResponse = new Promise<Response>((resolve) => {
+    resolveReplacement = resolve;
+  });
+  let fetchCount = 0;
+  globalThis.fetch = async () => {
+    fetchCount++;
+    if (fetchCount === 1) return Response.json(collection([null]));
+    if (fetchCount === 2) return replacementResponse;
+    throw new Error('Unexpected third NADM request');
+  };
+  const read = () => fetchNadmArtifact('/nadm', {}, new AbortController().signal, 1000);
+  let replacement: ReturnType<typeof read> | undefined;
+  const unsubscribe = onSharedTransportSettled(() => {
+    unsubscribe();
+    // The failed entry is gone, but activation has not handled the rejection yet.
+    replacement = read();
+    void replacement.catch(() => {});
+  });
+  try {
+    // Activation should fail before making any map calls.
+    const activation = activate({} as MapLibreMap);
+    await Promise.all([activation, expect(read()).rejects.toThrow(NadmCollectionError)]);
+    expect(registry.getStatus(layerKey)).toBe('error');
+    expect(replacement).toBeDefined();
+    resolveReplacement(Response.json(collection([])));
+    const artifact = await replacement;
+    expect(artifact?.verdict).toEqual({ kind: 'empty' });
+    expect(await read()).toBe(artifact);
+    expect(fetchCount).toBe(2);
+  } finally {
+    unsubscribe();
+    cancelActivation();
+    globalThis.fetch = previousFetch;
+    invalidateSharedJsonRequest(NADM_CURRENT_SHARED_KEY);
+    timeline.setHorizon(previousHorizon);
+    if (previousStatus === undefined) registry.deactivate(layerKey);
+    else registry.setStatus(layerKey, previousStatus);
+  }
+});
 
 /**
  * The minimap's sibling inputs, well-formed. The land base spans the whole
@@ -119,7 +166,10 @@ for (const [name, payload, message] of MALFORMED) {
 }
 
 test('the layer keeps what the verdict accepts: a snapshot for ok, null (no-data) for empty', () => {
-  expect(validateNadmSnapshot(VALID)).toEqual({ month: '2026-07', collection: VALID });
+  expect(validateNadmSnapshot(VALID)).toEqual({
+    month: '2026-07',
+    collection: collection([feature('D2', '202607'), feature('D0', '202607')])
+  });
   expect(validateNadmSnapshot(EMPTY)).toBeNull();
 });
 

@@ -32,7 +32,7 @@ registerHooks({
 });
 
 const { hasPolygonCoordinates, assertFeatureCollection, isTruncated } = await import('../src/util/geojson-checks.ts');
-const { validateNadmCollection, NadmCollectionError } = await import('../src/util/nadm-collection.ts');
+const { fetchNadmArtifact, parseNadmArtifact, validateNadmCollection, NadmCollectionError } = await import('../src/util/nadm-collection.ts');
 const { nadmPolygonsFromGeometry } = await import('../src/util/nadm.ts');
 const { parseMapPayload } = await import('../src/layers/nws-alerts.ts');
 const { registry } = await import('../src/state/registry.ts');
@@ -42,6 +42,25 @@ const LAYERS = {
 };
 
 const RING = [[-120, 48], [-118, 48], [-118, 50], [-120, 50], [-120, 48]];
+
+test('NADM publishes the same drought classes to the map and minimap', async (t) => {
+  const geometry = { type: 'Polygon', coordinates: [RING] };
+  const canonical = { type: 'Feature', properties: { DROUGHTCAT: 'D0', YEAR_MONTH: '202607' }, geometry };
+  const padded = { ...canonical, properties: { ...canonical.properties, DROUGHTCAT: ' d2 ' } };
+  const payload = { type: 'FeatureCollection', features: [canonical, padded] };
+  t.mock.method(globalThis, 'fetch', async () => Response.json(payload));
+
+  const { collection, verdict } = await fetchNadmArtifact('/nadm', {}, new AbortController().signal, 1000);
+
+  assert.equal(verdict.kind, 'ok');
+  assert.deepEqual(collection.features.map((feature) => feature.properties.DROUGHTCAT), ['D0', 'D2']);
+  assert.deepEqual(verdict.features.map((feature) => feature.code), ['D0', 'D2']);
+  assert.equal(verdict.features[1].properties.DROUGHTCAT, ' d2 ');
+  assert.equal(collection.features[0], verdict.features[0].feature);
+  assert.equal(collection.features[1].geometry, verdict.features[1].geometry);
+  assert.equal(parseNadmArtifact(collection).collection, collection);
+});
+
 const GEOMETRIES = [
   ['a Polygon', { type: 'Polygon', coordinates: [RING] }, true],
   ['a MultiPolygon', { type: 'MultiPolygon', coordinates: [[RING], [RING]] }, true],

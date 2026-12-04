@@ -8,6 +8,8 @@ import {
   type MinimapDroughtSnapshot,
 } from '../src/state/minimap-drought';
 import { URLS } from '../src/config/urls';
+import { invalidateSharedJsonRequest } from '../src/util/fetch';
+import { NADM_CURRENT_SHARED_KEY } from '../src/util/nadm-collection';
 import { FRAMING_KEYS, framingMayContainNunavut } from '../src/config/framings';
 import {
   FRAMING_ANALYSIS_AREAS,
@@ -359,6 +361,7 @@ test.describe.serial('minimap drought load with an optional Nunavut mask', () =>
   async function runLoad(
     answer: (url: string) => Response | Promise<Response>,
   ): Promise<MinimapDroughtSnapshot> {
+    invalidateSharedJsonRequest(NADM_CURRENT_SHARED_KEY);
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (input) => answer(String(input));
     const release = retainMinimapDrought(() => undefined);
@@ -372,6 +375,7 @@ test.describe.serial('minimap drought load with an optional Nunavut mask', () =>
     } finally {
       release();
       globalThis.fetch = originalFetch;
+      invalidateSharedJsonRequest(NADM_CURRENT_SHARED_KEY);
     }
   }
 

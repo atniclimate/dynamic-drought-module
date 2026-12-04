@@ -46,6 +46,7 @@ import { buildPlaceConditionsHtml } from '../ui/popup-conditions';
 import { buildBoundaryContext, resolveBoundaryTitle } from '../impact/context';
 import { registerClickTarget } from '../map/interaction-coordinator';
 import { fetchSharedJsonWithBudget, US_STATES_SHARED_KEY } from '../util/fetch';
+import { parseUsStates } from '../util/geojson-checks';
 import { registry } from '../state/registry';
 
 const LAYER_KEY = 'states';
@@ -182,13 +183,14 @@ export async function activate(map: maplibregl.Map): Promise<void> {
     // value below is read-only here (handed straight to `map.addSource`,
     // never sorted, pushed, or written to), so sharing the reference is
     // safe.
-    geojson = (await fetchSharedJsonWithBudget(
+    geojson = await fetchSharedJsonWithBudget(
       US_STATES_SHARED_KEY,
       URLS.usStatesLocal,
       null,
       signal,
-      FETCH_TIMEOUT_MS
-    )) as FeatureCollection;
+      FETCH_TIMEOUT_MS,
+      parseUsStates
+    );
   } catch (err) {
     // Aborted means superseded or deactivated; drop silently per invariant 5.
     if (signal.aborted) return;

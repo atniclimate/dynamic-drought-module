@@ -42,18 +42,13 @@ import type { FramingKey } from '../config/framings';
 import { FRAMING_KEYS, framingMayContainNunavut } from '../config/framings';
 import type { DroughtSeverityCode } from '../config/palette';
 import { URLS } from '../config/urls';
-import {
-  fetchJsonWithBudget,
-  fetchSharedJsonWithBudget,
-  invalidateSharedJsonRequest,
-} from '../util/fetch';
+import { fetchJsonWithBudget } from '../util/fetch';
 import { nadmPolygonsFromGeometry } from '../util/nadm';
-// The structural verdict shared with the map layer (DR-052 follow-up): the
-// two consumers of the 'nadm-current' transport read the payload through
-// one function, so neither can evict what the other accepted.
 import {
+  fetchNadmArtifact,
   NADM_CLASS_CODES as NADM_DROUGHT_CODES,
   type NadmClassCode as NadmDroughtCode,
+  type NadmCollectionVerdict,
   validateNadmCollection,
 } from '../util/nadm-collection';
 
@@ -272,16 +267,10 @@ function prepareAnalysisExclusions(value: unknown): readonly PreparedPolygon[] {
 }
 
 function prepareNadm(
-  value: unknown,
+  verdict: NadmCollectionVerdict,
   landValue: unknown,
   analysisExclusionValue: unknown,
 ): PreparedNadm {
-  // The shared structural verdict (one reading for both consumers). An
-  // empty collection is well-formed and is the issuer's answer, not a
-  // malformed payload; the minimap has no summary to draw from it, so it
-  // throws here for `derive`'s callers, and `load` below screens that case
-  // out BEFORE this point so the shared entry is never evicted for it.
-  const verdict = validateNadmCollection(value);
   if (verdict.kind === 'empty') {
     throw new Error('NADM response has no classified features.');
   }
@@ -512,7 +501,15 @@ export function deriveMinimapDroughtSnapshot(
   landValue: unknown,
   analysisExclusionValue: unknown,
 ): MinimapDroughtSnapshot {
-  const prepared = prepareNadm(value, landValue, analysisExclusionValue);
+  return summarizeNadm(validateNadmCollection(value), landValue, analysisExclusionValue);
+}
+
+function summarizeNadm(
+  verdict: NadmCollectionVerdict,
+  landValue: unknown,
+  analysisExclusionValue: unknown,
+): MinimapDroughtSnapshot {
+  const prepared = prepareNadm(verdict, landValue, analysisExclusionValue);
   const summaries: Partial<Record<FramingKey, FramingDroughtSummary>> = {};
   for (const key of FRAMING_KEYS) {
     if (key === 'hawaii') {
@@ -569,9 +566,8 @@ async function load(): Promise<void> {
   const signal = controller.signal;
   publish({ status: 'loading', month: null, summaries: EMPTY_SUMMARIES });
   try {
-    const [value, landValue, analysisExclusionValue] = await Promise.all([
-      fetchSharedJsonWithBudget(
-        'nadm-current',
+    const [{ verdict }, landValue, analysisExclusionValue] = await Promise.all([
+      fetchNadmArtifact(
         URLS.nadmCurrentGeojson,
         { cache: 'no-cache' },
         signal,
@@ -593,27 +589,13 @@ async function load(): Promise<void> {
     ]);
     if (signal.aborted) return;
 
-    // Eviction rule for the shared 'nadm-current' entry (DR-052 follow-up):
-    // evict ONLY when the shared payload itself fails the structural
-    // verdict the map layer also applies. A failed sibling fetch says
-    // nothing about that payload (and a failed shared transport evicts
-    // itself in fetch.ts), and an empty collection is the issuer's honest
-    // answer, which the layer keeps as `no-data`; throwing the entry away
-    // for either used to make the other consumer fetch again.
-    let empty = false;
-    try {
-      empty = validateNadmCollection(value).kind === 'empty';
-    } catch (error) {
-      invalidateSharedJsonRequest('nadm-current');
-      throw error;
-    }
-    if (empty) {
+    if (verdict.kind === 'empty') {
       console.warn('[minimap-drought] the consensus returned no classified polygons.');
       publish({ status: 'unavailable', month: null, summaries: EMPTY_SUMMARIES });
       return;
     }
     publish(
-      deriveMinimapDroughtSnapshot(value, landValue, analysisExclusionValue),
+      summarizeNadm(verdict, landValue, analysisExclusionValue),
     );
   } catch (error) {
     if (signal.aborted) return;

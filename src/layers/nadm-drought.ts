@@ -24,11 +24,7 @@ import {
 } from '../ui/legend-registry';
 import type { IssuedModel, PopupClock } from '../ui/popup-frame';
 import { clearTimeBar, setTimeBar } from '../ui/time-bar';
-import {
-  fetchSharedJsonWithBudget,
-  invalidateSharedJsonRequest
-} from '../util/fetch';
-import { validateNadmCollection } from '../util/nadm-collection';
+import { fetchNadmArtifact, parseNadmArtifact } from '../util/nadm-collection';
 
 const LAYER_KEY = 'nadm-drought';
 const SOURCE_ID = 'nadm-drought-areas';
@@ -72,14 +68,14 @@ const COLOR_EXPRESSION: maplibregl.ExpressionSpecification = [
  * of the `'nadm-current'` transport can never disagree about what to evict),
  * with `empty` reported as `null`, the layer's honest `no-data` state.
  * Exported for the pure agreement spec (`tests/nadm-shared-payload.spec.ts`).
- * Throws on a malformed payload; the caller evicts the shared entry then.
+ * Throws on a malformed payload.
  */
 export function validateNadmSnapshot(value: unknown): NadmSnapshot | null {
-  const verdict = validateNadmCollection(value);
+  const { collection, verdict } = parseNadmArtifact(value);
   if (verdict.kind === 'empty') return null;
   return {
     month: verdict.month,
-    collection: value as unknown as GeoJSON.FeatureCollection
+    collection
   };
 }
 
@@ -178,18 +174,15 @@ export async function activate(map: maplibregl.Map): Promise<void> {
 
   let snapshot: NadmSnapshot | null;
   try {
-    snapshot = validateNadmSnapshot(
-      await fetchSharedJsonWithBudget(
-        'nadm-current',
-        URLS.nadmCurrentGeojson,
-        { cache: 'no-store' },
-        signal,
-        15_000
-      )
+    const { collection, verdict } = await fetchNadmArtifact(
+      URLS.nadmCurrentGeojson,
+      { cache: 'no-store' },
+      signal,
+      15_000
     );
+    snapshot = verdict.kind === 'empty' ? null : { month: verdict.month, collection };
   } catch (error) {
     if (signal.aborted) return;
-    invalidateSharedJsonRequest('nadm-current');
     console.warn('[nadm-drought] continental GeoJSON load failed.', error);
     registry.setStatus(LAYER_KEY, 'error');
     return;

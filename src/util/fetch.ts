@@ -194,7 +194,7 @@ export async function fetchBufferedWithBudget(
 
 /**
  * Shared-transport key for the bundled US state boundaries (DDM-P14-T06).
- * Seven readers across the codebase read `public/data/us-states.geojson`
+ * Several readers across the codebase read `public/data/us-states.geojson`
  * independently (the states layer's own activation, the click-door fallback
  * in `location-identity.ts`, the `select=` deep link, the place catalog's
  * state list, the Place studio's selection and overlap-candidate readers,
@@ -206,9 +206,8 @@ export const US_STATES_SHARED_KEY = 'us-states-geojson';
 
 /**
  * Shared-transport key for the bundled ENSO indices snapshot (DDM-P14-T06).
- * The ENSO briefing claims (`fetchEnsoClaims`) and the ENSO minimap label
- * (`readEnsoPhaseLabel`) each read `public/data/enso-indices.json`
- * independently; this key collapses them to one fetch.
+ * The ENSO briefing claims, minimap label and box popup read
+ * `public/data/enso-indices.json` through one fetch.
  */
 export const ENSO_INDICES_SHARED_KEY = 'enso-indices-json';
 
@@ -276,9 +275,8 @@ export function onSharedTransportSettled(listener: () => void): () => void {
 }
 
 /**
- * Drop a shared artifact after a consumer rejects its payload shape. A
- * fulfilled transport is otherwise retained for the page lifetime, so schema
- * validation failures must explicitly make the next activation fetch again.
+ * Explicitly clear a shared entry, including a pending transport. Payload
+ * validation failures evict their own entry in the transport.
  */
 export function invalidateSharedJsonRequest(key: string): void {
   const request = sharedJsonRequests.get(key);
@@ -292,12 +290,28 @@ export function invalidateSharedJsonRequest(key: string): void {
  * caller can cancel its own wait; the transport is cancelled when its final
  * consumer leaves before completion. Failed requests are evicted for retry.
  */
+export function fetchSharedJsonWithBudget<T>(
+  key: string,
+  url: string,
+  opts: RequestInit | null,
+  signal: AbortSignal,
+  timeoutMs: number,
+  parse: (value: unknown) => T,
+): Promise<T>;
 export function fetchSharedJsonWithBudget(
   key: string,
   url: string,
   opts: RequestInit | null,
   signal: AbortSignal,
   timeoutMs: number,
+): Promise<unknown>;
+export function fetchSharedJsonWithBudget(
+  key: string,
+  url: string,
+  opts: RequestInit | null,
+  signal: AbortSignal,
+  timeoutMs: number,
+  parse?: (value: unknown) => unknown,
 ): Promise<unknown> {
   if (signal.aborted) {
     return Promise.reject(new DOMException('Aborted', 'AbortError'));
@@ -312,12 +326,14 @@ export function fetchSharedJsonWithBudget(
       consumers: 0,
     };
     pendingSharedTransportEntries.set(next, key);
+    // A key has one parser, shared by every consumer. Validate before publishing
+    // a success so rejection can only evict the entry that owns this transport.
     next.promise = fetchJsonWithBudget(
       url,
       opts,
       controller.signal,
       timeoutMs,
-    ).then(
+    ).then(parse).then(
       (value) => {
         next.controller = null;
         settleSharedTransport(next);

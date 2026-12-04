@@ -44,6 +44,7 @@ import type * as maplibregl from 'maplibre-gl';
 import type { FeatureCollection, GeoJsonProperties } from 'geojson';
 
 import { fetchSharedJsonWithBudget, US_STATES_SHARED_KEY } from '../util/fetch';
+import { parseUsStates } from '../util/geojson-checks';
 import { pointInPolygonGeometry } from '../util/point-in-polygon';
 
 /** Two-letter postal code plus display name for the containing state. */
@@ -185,13 +186,14 @@ async function loadBundledStates(signal: AbortSignal): Promise<FeatureCollection
     // Place studio), each caller waits with its own signal so a superseded
     // click cannot cancel a live one, and a failure is evicted so the next
     // click retries. The collection is only ever read here, never mutated.
-    return (await fetchSharedJsonWithBudget(
+    return await fetchSharedJsonWithBudget(
       US_STATES_SHARED_KEY,
       STATES_LOCAL_URL,
       null,
       signal,
-      STATES_FETCH_TIMEOUT_MS
-    )) as FeatureCollection;
+      STATES_FETCH_TIMEOUT_MS,
+      parseUsStates
+    );
   } catch (err) {
     // An aborted wait is a superseded click, not a real failure.
     if (signal.aborted) return null;
