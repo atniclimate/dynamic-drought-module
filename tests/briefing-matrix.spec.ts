@@ -971,24 +971,24 @@ test('chart label text renders at a fixed CSS size within 1 px at 1280x720, 1440
     })
   );
 
-  const heights: Record<string, number[]> = {};
-  for (const viewport of [
+  const viewports = [
     { width: 1280, height: 720 },
     { width: 1440, height: 900 },
     { width: 2560, height: 1440 }
-  ]) {
+  ] as const;
+  await page.setViewportSize(viewports[0]);
+  await gotoApp(page, '?view=brief&layers=places&select=state:WA');
+  await showFullDetail(page);
+  const chart = page.locator('#impact-panel .impact-claim-chart svg.ddm-chart[aria-label*="DSCI"]').first();
+  await expect(chart).toBeVisible({ timeout: 15_000 });
+  // Wait for the fonts without holding an SVG handle across a possible redraw.
+  await page.evaluate(async () => {
+    await document.fonts.ready;
+  });
+
+  const heights: Record<string, number[]> = {};
+  for (const viewport of viewports) {
     await page.setViewportSize(viewport);
-    await gotoApp(page, '?view=brief&layers=places&select=state:WA');
-    await showFullDetail(page);
-    const chart = page.locator('#impact-panel .impact-claim-chart svg.ddm-chart[aria-label*="DSCI"]').first();
-    await expect(chart).toBeVisible({ timeout: 15_000 });
-    // Fonts first, outside the read: a read that awaits inside evaluate can
-    // outlive the SVG it resolved when the briefing re-renders its chart,
-    // and a detached SVG measures 0 px. The poll gates on layout only, so a
-    // label size difference still fails the comparison below.
-    await page.evaluate(async () => {
-      await document.fonts.ready;
-    });
     let reading = { width: 0, texts: [] as number[] };
     await expect
       .poll(
