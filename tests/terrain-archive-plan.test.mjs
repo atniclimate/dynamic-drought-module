@@ -224,8 +224,8 @@ test('end to end: fetch checks MD5, refuses a partial mirror, then render, pyram
     cells.push({ cell: name, key, size: bytes.length, etag: createHash('md5').update(bytes).digest('hex'), lastModified: '2026-01-01T00:00:00.000Z', url });
   }
   transport.open = async url => Readable.from([bodies.get(url)]);
-  // East of -120 no cell is mirrored, so the rectangle needs the zero tile there.
-  const boxes = [{ west: -121.6, south: 44.3, east: -119.4, north: 44.7 }];
+  // A narrow strip crosses both mirrored cells and reaches an ocean-only tile east of -120.
+  const boxes = [{ west: -121.05, south: 44.49, east: -119.8, north: 44.51 }];
   const manifest = { retrieved: '2026-11-06T00:00:00.000Z', cells: [{ ...cells[0], etag: 'f'.repeat(32) }, cells[1]], lastModified: '2026-01-01T00:00:00.000Z' };
   await writeFile(join(root, 'manifest.json'), JSON.stringify(manifest));
   const base = { root, run: root, boxes, zooms: [10], workers: 2, streams: 2, maxZoom: 10, key: 'test-z10.pmtiles', decode: true };
@@ -268,7 +268,8 @@ test('verify-local fails below -100 m and on skipped decoded checks; assemble re
     lastModified: '2026-01-01T00:00:00.000Z', url: 'https://prd-tnm.s3.amazonaws.com/' + key };
   transport.open = async () => Readable.from([bytes]);
   await writeFile(join(root, 'manifest.json'), JSON.stringify({ retrieved: '2026-11-06T00:00:00.000Z', cells: [cell], lastModified: cell.lastModified }));
-  const base = { root, run: root, boxes: [{ west: -121.9, south: 44.3, east: -120.6, north: 44.7 }], zooms: [10], workers: 2, streams: 1,
+  // Include the cell's low western edge and Mount Jefferson in a single z10 tile.
+  const base = { root, run: root, boxes: [{ west: -121.99, south: 44.67, east: -121.79, north: 44.68 }], zooms: [10], workers: 2, streams: 1,
     maxZoom: 10, key: 'low-z10.pmtiles', decode: true };
   for (const command of ['fetch', 'render', 'pyramid']) await runCommand({ ...base, command });
   // A hard kill mid-assemble leaves the final path without its summary: resume must refuse, not skip.
