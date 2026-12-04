@@ -15,8 +15,8 @@
  * Hard rules from the project stewardship policy:
  *   - The Worker MUST NOT transform response bodies.
  *   - The Worker MUST NOT cache aggressively (default time-to-live 60 seconds;
- *     the one exception is the pinned WHP exportImage tile, which tells the
- *     browser to keep it a day, because that map is a fixed 2023 product).
+ *     a cacheable pinned WHP exportImage tile can stay in the browser for a
+ *     day because that map is a fixed 2023 product).
  *   - The Worker MUST NOT log request bodies, headers, or query strings.
  *   - The Worker MUST NOT add tracking, analytics, or telemetry collection.
  *   - The Worker MUST forward only normalized Accept plus its fixed User-Agent.
@@ -196,7 +196,7 @@ function isExportImageRoute(upstreamUrl: URL): boolean {
 
 const USER_AGENT =
   "DDM-Proxy/0.1.0 (+https://github.com/atniclimate/dynamic-drought-module)";
-const WORKER_REVISION = "2026-11-16-tribal-statistics-v8";
+const WORKER_REVISION = "2026-12-04-proxy-reliability-v9";
 
 const UPSTREAM_TIMEOUT_MS = 12_000;
 export const MAX_UPSTREAM_BYTES = 16 * 1024 * 1024;
@@ -379,8 +379,9 @@ export function buildUpstreamRequest(
 /**
  * Build the response we send back to the browser, given the upstream response.
  * Headers are copied with the strip-list applied; CORS headers are injected;
- * the body is passed through unchanged; the upstream `Cache-Control` is kept
- * if present, otherwise a short default time-to-live is applied.
+ * the body is passed through unchanged. Cacheable WHP images get a day in
+ * the browser. Other responses keep upstream `Cache-Control` if present or
+ * get a short default time-to-live.
  */
 export function buildClientResponse(upstream: Response, upstreamUrl: URL): Response {
   const responseHeaders = new Headers();
@@ -398,9 +399,9 @@ export function buildClientResponse(upstream: Response, upstreamUrl: URL): Respo
     responseHeaders.set(name, value);
   }
   if (
-    upstream.status === 200 &&
     isExportImageRoute(upstreamUrl) &&
-    (upstream.headers.get("Content-Type") ?? "").startsWith("image/")
+    (upstream.headers.get("Content-Type") ?? "").startsWith("image/") &&
+    permitsEdgeCaching(upstream)
   ) {
     // WHP is a fixed 2023 map and the tile query is pinned, so a browser
     // never needs to ask the Worker twice for the same tile. Image bodies
@@ -680,11 +681,14 @@ function edgeCacheMaxAge(response: Response): number {
 }
 
 /**
- * Build the copy stored in caches.default. The original Cache-Control value is
- * retained in an internal marker so cache hits can return the upstream header
- * while Cloudflare expires its own copy after at most 60 seconds.
+ * Build the copy stored in caches.default. An internal marker retains the
+ * client Cache-Control for cache hits. The edge lifetime follows upstream
+ * freshness and is capped at 60 seconds.
  */
-export function prepareResponseForEdgeCache(response: Response): Response {
+export function prepareResponseForEdgeCache(
+  response: Response,
+  upstream: Response = response
+): Response {
   const headers = new Headers(response.headers);
   headers.set(
     CACHED_ORIGIN_CACHE_CONTROL,
@@ -692,7 +696,7 @@ export function prepareResponseForEdgeCache(response: Response): Response {
   );
   headers.set(
     "Cache-Control",
-    `public, max-age=${edgeCacheMaxAge(response)}`
+    `public, max-age=${edgeCacheMaxAge(upstream)}`
   );
   return new Response(response.body, {
     status: response.status,
@@ -816,7 +820,7 @@ export default {
     const cacheKey = buildCacheKey(upstreamUrl, normalizeAccept(request));
 
     if (cacheable) {
-      const cached = await cache.match(cacheKey);
+      const cached = await cache.match(cacheKey).catch(() => undefined);
       if (cached !== undefined) {
         const restored = restoreResponseFromEdgeCache(cached);
         if (restored !== null) return restored;
@@ -853,10 +857,11 @@ export default {
     // client). `ctx.waitUntil` lets the cache write outlive the response.
     if (
       cacheable &&
-      permitsEdgeCaching(clientResponse)
+      permitsEdgeCaching(upstreamResponse)
     ) {
       const responseToCache = prepareResponseForEdgeCache(
-        clientResponse.clone()
+        clientResponse.clone(),
+        upstreamResponse
       );
       ctx.waitUntil(cache.put(cacheKey, responseToCache).catch(() => undefined));
     }

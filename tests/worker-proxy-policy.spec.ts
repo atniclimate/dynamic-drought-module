@@ -796,7 +796,7 @@ test('the deadline cancels a stalled body even when the stream ignores the fetch
   expect(cancelled).toBe(true);
 });
 
-test('a full proxy read preserves bytes and swallows cache.put rejection', async () => {
+test('a full proxy read preserves bytes when cache reads and writes reject', async () => {
   const originalFetch = globalThis.fetch;
   const originalCaches = Object.getOwnPropertyDescriptor(globalThis, 'caches');
   const bytes = new Uint8Array([137, 80, 78, 71, 0, 255, 10]);
@@ -812,11 +812,13 @@ test('a full proxy read preserves bytes and swallows cache.put rejection', async
   } = { upstreamRequest: null, cachedKey: null, cachedResponse: null };
 
   const fakeCache = {
-    match: async () => undefined,
+    match: async () => {
+      throw new Error('simulated cache read rejection');
+    },
     put: async (key: Request, response: Response) => {
       seen.cachedKey = key;
       seen.cachedResponse = response;
-      throw new Error('simulated cache rejection');
+      throw new Error('simulated cache write rejection');
     }
   };
 
@@ -829,7 +831,7 @@ test('a full proxy read preserves bytes and swallows cache.put rejection', async
     return new Response(bytes, {
       status: 200,
       headers: {
-        'Cache-Control': 'public, max-age=3600',
+        'Cache-Control': 'public, max-age=3600, s-maxage=12',
         'Access-Control-Allow-Credentials': 'true',
         'Access-Control-Allow-Origin': 'https://upstream.example',
         'Content-Type': 'image/png',
@@ -881,7 +883,7 @@ test('a full proxy read preserves bytes and swallows cache.put rejection', async
     }
     expect(seen.cachedKey.headers.get('Accept')).toBe('image/png');
     expect(seen.cachedResponse.headers.get('Cache-Control')).toBe(
-      'public, max-age=60'
+      'public, max-age=12'
     );
     await expect(Promise.all(background)).resolves.toBeDefined();
   } finally {
@@ -891,6 +893,26 @@ test('a full proxy read preserves bytes and swallows cache.put rejection', async
     } else {
       Reflect.deleteProperty(globalThis, 'caches');
     }
+  }
+});
+
+test('exportImage 200 preserves restrictive upstream cache controls', () => {
+  const url = new URL(
+    'https://imagery.geoplatform.gov/iipp/rest/services/Fire_Aviation/USFS_EDW_RMRS_WildfireHazardPotentialClassified/ImageServer/exportImage?f=image'
+  );
+  for (const cacheControl of [
+    'private, max-age=600',
+    'no-store',
+    'no-cache',
+    'public, max-age=0',
+    'public, s-maxage=0'
+  ]) {
+    const upstream = new Response(null, {
+      headers: { 'Content-Type': 'image/png', 'Cache-Control': cacheControl }
+    });
+    const client = buildClientResponse(upstream, url);
+    expect(client.headers.get('Cache-Control')).toBe(cacheControl);
+    expect(permitsEdgeCaching(client)).toBe(false);
   }
 });
 
