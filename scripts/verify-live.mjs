@@ -5,14 +5,15 @@
  * Proves, against the site at --base (default: the public Pages seat):
  *
  *   1. propagation: an entry asset index.html references contains the
- *      expected build SHA, polled up to --settle-ms because the Pages CDN
+ *      expected build SHA and nonce, polled up to --settle-ms because the Pages CDN
  *      can serve the previous build for a short while after deploy-pages
  *      returns;
  *   2. seat: every script, modulepreload, and stylesheet index.html
  *      references resolves 200 relative to the base (the subpath contract:
  *      the repository seat mounts the artifact beneath its name);
  *   3. range: each PMTiles archive shipped from public/data answers a
- *      16 KiB byte-range request with 206 and a Content-Range from byte 0
+ *      16 KiB byte-range request with 206 and the full requested span from
+ *      byte 0, or the full archive if shorter, with a Content-Range
  *      whose TOTAL equals the size of that file in the checked-out commit,
  *      so a stale or truncated archive at the same stable path cannot pass
  *      a self-consistent range answer off as the shipped one;
@@ -59,6 +60,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   EXPECTED_BOOT_LAYERS,
+  RANGE_BYTES,
   TERMINAL_STATUSES,
   evaluateAssets,
   evaluateEmbedCorner,
@@ -67,6 +69,8 @@ import {
   evaluateStamp,
   extractStamp,
   parseArgs,
+  previousLayerStatuses,
+  readRangeResponse,
   receiptOk,
   renderSummary,
 } from './lib/live-receipts.mjs';
@@ -76,10 +80,9 @@ import {
 // HTTP conversation rather than an npm install and a Chromium provision.
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const PUBLIC_DATA = join(__dirname, '..', 'public', 'data');
+const PUBLIC_DATA = process.env.DDM_LIVE_PUBLIC_DATA ?? join(__dirname, '..', 'public', 'data');
 const FETCH_TIMEOUT_MS = 30_000;
 const BOOT_TIMEOUT_MS = 60_000;
-const RANGE_BYTES = 16_384;
 // After every pill is terminal, how long to wait before re-reading them for
 // the final state (a tile watcher can downgrade a raster layer's `ready`).
 const STABILITY_MS = 4_000;
@@ -127,11 +130,8 @@ function record(name, verdict) {
 }
 
 /**
- * The layer statuses an earlier receipt recorded, per boot, when one was
- * supplied AND it describes the same site. A receipt from another base
- * says nothing about this one, and no receipt at all means the
- * ready-to-unavailable comparison cannot be made: both are recorded as a
- * check with a warning rather than passing silently.
+ * Use only a completed passing deep receipt of this site. Record when the
+ * ready-to-unavailable comparison has no usable baseline.
  */
 async function loadPreviousStatuses() {
   if (!args.previous) {
@@ -153,17 +153,14 @@ async function loadPreviousStatuses() {
     });
     return null;
   }
-  if (previous?.base !== args.base) {
+  const byBoot = previousLayerStatuses(previous, args.base);
+  if (!byBoot) {
     record('layers:previous-receipt', {
       ok: true,
       reasons: [],
-      warnings: [`previous receipt describes ${previous?.base ?? 'no base'}, not ${args.base}, so the ready-to-unavailable comparison was skipped`],
+      warnings: ['previous receipt is not a passing deep proof with boot statuses for this base, so the ready-to-unavailable comparison was skipped'],
     });
     return null;
-  }
-  const byBoot = new Map();
-  for (const boot of previous.boots ?? []) {
-    byBoot.set(boot.name, Object.fromEntries((boot.layers ?? []).map((l) => [l.key, l.status])));
   }
   record('layers:previous-receipt', {
     ok: true,
@@ -173,9 +170,13 @@ async function loadPreviousStatuses() {
   return byBoot;
 }
 
-async function get(url, init = {}) {
-  // Keep the deadline active while callers consume the response body.
-  return fetch(url, { cache: 'no-store', redirect: 'follow', ...init, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+async function get(url, init = {}, propagationSignal) {
+  // Both deadlines stay active while callers consume the response body.
+  const requestSignal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+  const signals = [requestSignal, propagationSignal, init.signal].filter(Boolean);
+  const signal = AbortSignal.any(signals);
+  signal.throwIfAborted();
+  return fetch(url, { cache: 'no-store', redirect: 'follow', ...init, signal });
 }
 
 function cacheHeaders(res) {
@@ -204,20 +205,20 @@ function assetUrls(html, base) {
  * One Pages snapshot: index.html and every asset it references. A
  * JavaScript asset is downloaded (only script can carry the compile-time
  * stamp) and measured in UTF-8 bytes; every other asset is HEAD-checked.
- * The snapshot is retried as a whole until the SHA is present AND every
- * asset answers 200, or the grace period ends, so a stylesheet that is
+ * The snapshot is retried as a whole until the stamp matches and the index
+ * and every asset answer 200, or the grace period ends, so a stylesheet that is
  * still propagating cannot fail a good deploy early.
  */
-async function pagesSnapshot() {
+async function pagesSnapshot(signal) {
   const rows = [];
   let found = false;
-  const stamp = { sha: null, nonce: null };
-  const res = await get(args.base);
+  let stamp = { sha: null, nonce: null };
+  const res = await get(args.base, {}, signal);
   const html = await res.text();
-  receipt.cache.index = { url: args.base, ...cacheHeaders(res) };
+  const cache = { index: { url: args.base, status: res.status, ...cacheHeaders(res) } };
   for (const url of assetUrls(html, args.base)) {
     if (url.endsWith('.js')) {
-      const r = await get(url);
+      const r = await get(url, {}, signal);
       const body = await r.text();
       rows.push({ url, status: r.status, bytes: Buffer.byteLength(body, 'utf8') });
       if (body.includes(args.expectSha)) found = true;
@@ -225,42 +226,66 @@ async function pagesSnapshot() {
       // from the shipped script so the light check can name the live nonce
       // without a browser.
       const carried = extractStamp(body);
-      stamp.sha = stamp.sha ?? carried.sha;
-      stamp.nonce = stamp.nonce ?? carried.nonce;
-      if (!receipt.cache.entry) receipt.cache.entry = { url, ...cacheHeaders(r) };
+      if (!stamp.sha && carried.sha && carried.nonce) stamp = carried;
+      if (!cache.entry) cache.entry = { url, ...cacheHeaders(r) };
     } else {
-      const r = await get(url, { method: 'HEAD' });
+      const r = await get(url, { method: 'HEAD' }, signal);
       rows.push({ url, status: r.status, bytes: Number(r.headers.get('content-length') ?? 0) });
     }
   }
-  return { rows, found, stamp };
+  return { rows, found, stamp, cache };
 }
+
+const expectedStamp = { sha: args.expectSha, nonces: args.expectNonces };
+let propagationDeadline;
 
 async function checkPropagationAndSeat() {
   const t0 = Date.now();
   const deadline = t0 + args.settleMs;
+  propagationDeadline = deadline;
+  const signal = args.settleMs > 0 ? AbortSignal.timeout(args.settleMs) : undefined;
   let propagation = [];
+  let wrongStamp = false;
   let seat = { ok: false, reasons: ['no snapshot taken'] };
+  let fetchFailure;
   for (;;) {
     try {
-      const { rows, found, stamp } = await pagesSnapshot();
-      receipt.assets = rows;
-      receipt.assetStamp = stamp;
+      const { rows, found, stamp, cache } = await pagesSnapshot(signal);
+      fetchFailure = undefined;
+      Object.assign(receipt, { assets: rows, assetStamp: stamp, cache });
       propagation = found
         ? []
-        : [`no referenced script contains ${args.expectSha} (index.html etag ${receipt.cache.index.etag ?? 'absent'})`];
+        : [`no referenced script contains ${args.expectSha} (index.html etag ${cache.index.etag ?? 'absent'})`];
+      // A minifier may hide the assignment syntax from the asset parser.
+      // A deep proof can still read an opaque stamp from the booted page.
+      if (found && (args.light || (stamp.sha && stamp.nonce))) {
+        propagation = evaluateStamp(stamp, expectedStamp).reasons;
+      }
+      wrongStamp = Boolean(found && stamp.sha && stamp.nonce && propagation.length);
       seat = evaluateAssets(rows);
+      if (cache.index.status !== 200) {
+        seat.ok = false;
+        seat.reasons.unshift(`${cache.index.status} ${cache.index.url} (index.html)`);
+      }
     } catch (error) {
-      propagation = [`fetch failed: ${String(error.message ?? error).slice(0, 160)}`];
-      seat = { ok: false, reasons: ['snapshot failed'] };
+      fetchFailure = `fetch failed: ${String(error.message ?? error).slice(0, 160)}`;
+      if (receipt.assetStamp === null) {
+        propagation = [fetchFailure];
+        seat = { ok: false, reasons: ['snapshot failed'] };
+      }
     }
     const settled = propagation.length === 0 && seat.ok;
-    if (settled || Date.now() + args.intervalMs > deadline) break;
-    console.log(`waiting for propagation (${Math.round((Date.now() - t0) / 1000)} s): ${[...propagation, ...seat.reasons].join('; ')}`);
+    if (settled || signal?.aborted || Date.now() + args.intervalMs > deadline) break;
+    const pending = fetchFailure ?? [...propagation, ...seat.reasons].join('; ');
+    console.log(`waiting for propagation (${Math.round((Date.now() - t0) / 1000)} s): ${pending}`);
     await new Promise((resolve) => setTimeout(resolve, args.intervalMs));
   }
   receipt.propagationMs = Date.now() - t0;
-  record('propagation:sha-in-assets', { ok: propagation.length === 0, reasons: propagation });
+  record(wrongStamp ? 'stamp:propagation' : 'propagation:sha-in-assets', {
+    ok: propagation.length === 0,
+    reasons: propagation,
+    warnings: fetchFailure && receipt.assetStamp !== null ? [`latest snapshot attempt: ${fetchFailure}`] : [],
+  });
   record('seat:assets-200', seat);
 }
 
@@ -273,7 +298,7 @@ async function checkPropagationAndSeat() {
  * read fails and the workflow escalates to the deep proof.
  */
 function checkAssetStamp() {
-  const verdict = evaluateStamp(receipt.assetStamp, { sha: args.expectSha, nonces: args.expectNonces });
+  const verdict = evaluateStamp(receipt.assetStamp, expectedStamp);
   verdict.reasons = verdict.reasons.map((r) =>
     r.replace('missing data-ddm-build-', 'no referenced script assigns data-ddm-build-'),
   );
@@ -296,16 +321,7 @@ async function checkRanges() {
     let row;
     try {
       const res = await get(url, { headers: { Range: `bytes=0-${RANGE_BYTES - 1}` } });
-      const buf = new Uint8Array(await res.arrayBuffer());
-      row = {
-        name,
-        url,
-        status: res.status,
-        contentRange: res.headers.get('content-range'),
-        acceptRanges: res.headers.get('accept-ranges'),
-        bytes: buf.length,
-        localBytes,
-      };
+      row = await readRangeResponse(res, { name, url, localBytes });
     } catch (error) {
       row = { name, url, status: 0, contentRange: null, acceptRanges: null, bytes: 0, localBytes, error: String(error.message ?? error).slice(0, 160) };
     }
@@ -373,12 +389,38 @@ async function boot(browser, name, contextOptions, query, { corner = false } = {
   const context = await browser.newContext(contextOptions);
   const page = await context.newPage();
   const errors = [];
+  let awaitingCommit = true;
+  // Reset at commit so errors from the outgoing page are discarded and load errors are kept.
+  page.on('framenavigated', (frame) => {
+    if (!awaitingCommit || frame !== page.mainFrame()) return;
+    awaitingCommit = false;
+    errors.length = 0;
+  });
   page.on('pageerror', (e) => errors.push(String(e).slice(0, 160)));
   const t0 = Date.now();
   const row = { name, url, bootMs: null, sha: null, nonce: null, errors, layers: [] };
   let booted = false;
+  let observedStamp = null;
   try {
+    const readStamp = async () => {
+      const stamp = await page.evaluate(() => ({
+        sha: document.documentElement.dataset.ddmBuildSha,
+        nonce: document.documentElement.dataset.ddmBuildNonce,
+      }));
+      if (stamp.sha || stamp.nonce) observedStamp = stamp;
+      return stamp;
+    };
     await page.goto(url, { waitUntil: 'load', timeout: BOOT_TIMEOUT_MS });
+    let stamp = await readStamp();
+    while (stamp.sha && stamp.nonce && !evaluateStamp(stamp, expectedStamp).ok
+      && Date.now() + args.intervalMs < propagationDeadline) {
+      await page.waitForTimeout(args.intervalMs);
+      const remaining = propagationDeadline - Date.now();
+      if (remaining <= 0) break;
+      awaitingCommit = true;
+      await page.reload({ waitUntil: 'load', timeout: Math.min(remaining, BOOT_TIMEOUT_MS) });
+      stamp = await readStamp();
+    }
     await page.waitForFunction(
       () => (document.querySelector('#region-select')?.options.length ?? 0) > 0,
       null,
@@ -386,13 +428,7 @@ async function boot(browser, name, contextOptions, query, { corner = false } = {
     );
     booted = true;
     row.bootMs = Date.now() - t0;
-    const stamp = await page.evaluate(() => ({
-      sha: document.documentElement.dataset.ddmBuildSha,
-      nonce: document.documentElement.dataset.ddmBuildNonce,
-    }));
-    row.sha = stamp.sha ?? null;
-    row.nonce = stamp.nonce ?? null;
-    record(`stamp:${name}`, evaluateStamp(stamp, { sha: args.expectSha, nonces: args.expectNonces }));
+    observedStamp = await readStamp();
 
     // A warm boot reaches the region select in a few hundred milliseconds,
     // before the registry has activated the first layer, so wait (bounded)
@@ -478,6 +514,11 @@ async function boot(browser, name, contextOptions, query, { corner = false } = {
     const message = String(error.message ?? error).slice(0, 160);
     record(booted ? `probe:${name}` : `boot:${name}`, { ok: false, reasons: [message] });
   } finally {
+    if (observedStamp) {
+      row.sha = observedStamp.sha ?? null;
+      row.nonce = observedStamp.nonce ?? null;
+      record(`stamp:${name}`, evaluateStamp(observedStamp, expectedStamp));
+    }
     await context.close();
   }
   record(`page-errors:${name}`, { ok: errors.length === 0, reasons: errors });
@@ -528,7 +569,7 @@ receipt.inconclusive = receipt.failed.length > 0 && receipt.failed.every((n) => 
 // `seat:` is in this set deliberately: an index.html that names an asset the
 // site answers with anything but 200 is a broken publish, not a product
 // regression, and both it and `propagation:` have the verifier's own settle
-// window plus the workflow's 10-minute pre-poll to clear a transient edge.
+// window plus the workflow's pre-poll to clear a transient edge.
 const DIVERGENCE_PREFIXES = ['stamp:', 'propagation:', 'seat:'];
 receipt.diverged = receipt.failed.some((n) => DIVERGENCE_PREFIXES.some((p) => n.startsWith(p)));
 await writeFile(args.out, JSON.stringify(receipt, null, 2));

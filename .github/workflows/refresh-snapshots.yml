@@ -10,7 +10,8 @@
 #
 # The workflow token's push does not recursively trigger another workflow.
 # After a changed snapshot is pushed, this workflow explicitly dispatches the
-# Pages workflow on main so the live embed receives the new artifact.
+# Pages workflow on main so the live embed receives the new artifact. An
+# unchanged refresh with an open failure issue retries dispatch before closing it.
 
 name: Refresh committed data snapshots
 
@@ -90,7 +91,7 @@ jobs:
       # Alert on any failure above (critical-review #12). Treat a red refresh as
       # a release blocker: the ENSO snapshot is aging toward its staleness hedge
       # and the impact briefing will start hedging its long-range horizon. The
-      # issue auto-closes on the next successful refresh.
+      # issue auto-closes after a successful refresh and Pages dispatch.
       - name: Open a refresh-failure issue
         if: failure()
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -115,14 +116,12 @@ jobs:
               marker,
               '## Scheduled ENSO snapshot refresh failed',
               '',
-              'The weekly rebuild of `public/data/enso-indices.json` did not complete.',
-              'Left unfixed, the committed snapshot ages past its 45-day staleness hedge and',
-              'the impact briefing begins hedging its long-range ENSO horizon.',
+              'The workflow could not refresh `public/data/enso-indices.json` or dispatch its Pages build.',
+              'If the live snapshot ages past 45 days, the impact briefing begins hedging its long-range ENSO horizon.',
               '',
               `Failed run: ${runUrl}`,
               '',
-              '_This issue auto-closes on the next successful refresh. Likely cause: a CPC',
-              'ascii index-table drift in `scripts/build-enso-snapshot.mjs`, or a suspended workflow._'
+              '_This issue auto-closes after a successful refresh and Pages dispatch._'
             ].join('\n');
             // Find this workflow's own issue by its marker, not by position.
             // `listForRepo` returns pull requests too (a labeled pull request
@@ -145,10 +144,11 @@ jobs:
               });
             }
 
-      # Close the refresh-failure issue after a successful run.
-      - name: Close the refresh-failure issue on success
+      - name: Recover Pages dispatch and close refresh issues
         if: success()
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          SNAPSHOT_CHANGED: ${{ steps.snapshot.outputs.changed }}
         with:
           script: |
             const label = 'snapshot-refresh-failed';
@@ -160,12 +160,18 @@ jobs:
               owner: context.repo.owner, repo: context.repo.repo,
               state: 'open', labels: label, per_page: 100
             });
-            for (const issue of open) {
-              if (issue.pull_request || !(issue.body ?? '').includes(marker)) continue;
+            const incidents = open.filter((issue) => !issue.pull_request && (issue.body ?? '').includes(marker));
+            // A prior run may have pushed the snapshot before its dispatch failed.
+            if (process.env.SNAPSHOT_CHANGED === 'false' && incidents.length > 0) {
+              await github.rest.actions.createWorkflowDispatch({
+                ...context.repo, workflow_id: 'deploy.yml', ref: 'main'
+              });
+            }
+            for (const issue of incidents) {
               await github.rest.issues.createComment({
                 owner: context.repo.owner, repo: context.repo.repo,
                 issue_number: issue.number,
-                body: 'The scheduled ENSO snapshot refresh succeeded; closing.'
+                body: 'The ENSO snapshot refresh succeeded and GitHub accepted the Pages workflow dispatch. Closing this refresh issue.'
               });
               await github.rest.issues.update({
                 owner: context.repo.owner, repo: context.repo.repo,

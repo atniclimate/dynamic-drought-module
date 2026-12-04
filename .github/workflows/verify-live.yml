@@ -76,9 +76,9 @@
 # Either failure path (a verification that did not prove the build, or an
 # undeployed head) opens or appends to ONE issue labeled deploy-divergence,
 # found by the same marker comment, so repeated failures never duplicate;
-# a green verification closes it while the deployed commit is still the
-# head of main. EVERY one of those mutations refetches main immediately
-# before writing: a run whose commit is no longer the head is superseded,
+# a passing deep proof closes it while the deployed commit is still the
+# current Pages inputs on main. EVERY one of those mutations refetches main
+# immediately before writing: a run for older Pages inputs is superseded,
 # not a finding, and ends green with a summary line instead of accusing a
 # commit the repository has moved past. The receipt carries URLs, status
 # codes, bytes, milliseconds, and status words only, never a body or a
@@ -88,14 +88,8 @@
 # proof sat in the deploy's `pages` concurrency group, so a newer push
 # cancelled an in-flight verification; if that newer run then failed
 # before its own deploy, the older commit stayed live with no receipt.
-# Here the verification has its own group, held at the job. GitHub
-# documents no ordering between taking a workflow-level concurrency group
-# and evaluating a job's `if`, so a workflow-level group would raise a
-# question the documentation does not answer: whether a run for a failed
-# or cancelled deploy could cancel an in-flight verification and then skip
-# itself. A job-level group avoids the question rather than betting on an
-# answer, and the group key mirrors both terms of the job `if` so a
-# non-success workflow_run lands in a per-run group either way.
+# Verification has its own job-level queue. A rerun of an older proof
+# cannot displace the proof of a newer deployment.
 #
 # Still not proved here: that Pages served a particular build to a
 # particular reader at a particular moment, and nothing between two daily
@@ -151,34 +145,18 @@ jobs:
     # main is a release to prove that way. Schedule and dispatch always
     # run: their whole purpose is the deploy that never succeeded.
     if: >-
-      github.event_name != 'workflow_run'
-      || (github.event.workflow_run.conclusion == 'success'
-          && github.event.workflow_run.head_branch == 'main')
-    # One compare at a time. The group is held at the JOB, not the
-    # workflow. GitHub's concurrency documentation says nothing about when
-    # a workflow-level group is taken relative to a job's `if`, so putting
-    # the group at the workflow would make the safety of this workflow
-    # depend on undocumented ordering: whether a run raised by a failed or
-    # cancelled deploy could take verify-live-main, cancel a running
-    # verification, and only then skip itself. At the job the question does
-    # not arise, because only a job that runs enters a job-level group, and
-    # the key below keeps any non-success workflow_run out of it regardless.
-    # This group is deliberately NOT the deploy's `pages` group.
-    #
-    # cancel-in-progress only for workflow_run: a post-deploy proof is
-    # newer truth than whatever is running, so it supersedes it (and brings
-    # its own receipt). A scheduled or dispatched compare instead QUEUES
-    # behind an in-flight post-deploy proof: cancelling that proof would
-    # destroy the receipt for a real release in order to re-ask a question
-    # the running job is already answering.
-    #
-    # The key mirrors BOTH terms of the job `if` above, conclusion and
-    # head_branch: a workflow_dispatch of deploy.yml from a branch that
-    # concludes success would otherwise take verify-live-main, cancel a
-    # running proof of a real release, and then skip itself.
+      github.ref == 'refs/heads/main'
+      && (github.event_name != 'workflow_run'
+          || (github.event.workflow_run.conclusion == 'success'
+              && github.event.workflow_run.head_repository.full_name == github.repository
+              && github.event.workflow_run.path == '.github/workflows/deploy.yml'
+              && github.event.workflow_run.head_branch == 'main'
+              && (github.event.workflow_run.event == 'push'
+                  || github.event.workflow_run.event == 'workflow_dispatch')))
+    # Keep each eligible receipt, including when an older proof is retried.
     concurrency:
-      group: verify-live-${{ (github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main')) && 'main' || github.run_id }}
-      cancel-in-progress: ${{ github.event_name == 'workflow_run' }}
+      group: verify-live-main
+      queue: max
     runs-on: ubuntu-latest
     # 45, not 50 and not the original 35: a cache-miss Chromium provision
     # takes up to 10 minutes (.github/workflows/browser-suite.yml documents
@@ -204,23 +182,27 @@ jobs:
       # without this line.
       actions: read
     steps:
-      # The commit the event points at: the deployed commit for a
-      # workflow_run (not the default branch head the event was raised
-      # against, which differ exactly when a newer push has landed), and
-      # the branch head at run creation otherwise. The resolve step below
-      # decides the commit actually under proof, and the align step moves
-      # the working tree if a scheduled run started late enough for main to
-      # have moved.
-      - name: Checkout the commit this event points at
+      # Resolve the expectation using this workflow's own code, including when
+      # an older deployment is rerun. The align step selects the build under proof.
+      - name: Checkout the workflow revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ github.sha }}
+          fetch-depth: 0
 
       - name: Set up Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
           cache: npm
+
+      - name: Preserve the workflow's Pages input policy
+        run: |
+          set -euo pipefail
+          if ! git cat-file -e "$GITHUB_WORKFLOW_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "$GITHUB_WORKFLOW_SHA"
+          fi
+          git show "$GITHUB_WORKFLOW_SHA:scripts/lib/pages-inputs.mjs" > "$RUNNER_TEMP/ddm-pages-inputs.mjs"
 
       # No npm install yet: the resolver imports only the standard library,
       # and an in-flight verdict should cost seconds, not a browser
@@ -276,9 +258,29 @@ jobs:
             done
             return 1
           }
+          incomplete_history() {
+            {
+              echo "verdict=in-flight"
+              echo "sha="
+              echo "nonce="
+              echo "nonces="
+              echo "warnings=GitHub did not provide complete deployment history"
+              echo "reason=GitHub did not provide complete deployment history for this compare. Nothing was compared and no issue was touched."
+            } >> "$GITHUB_OUTPUT"
+            {
+              echo "## Live compare: skipped, deployment history was unavailable or incomplete"
+              echo
+              echo "This run records \`in-flight\` and leaves the current issue state untouched."
+              echo
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::notice::Incomplete deployment history; recorded in-flight and ended green."
+            exit 0
+          }
           api_down=false
           runs='[]'
-          branch='{"commit":{"sha":"","commit":{"committer":{"date":""}}}}'
+          head=''
+          committed=''
+          equivalent='[]'
           if [ "$EVENT_NAME" != "workflow_run" ]; then
             # HEAD FIRST, then the runs. Two API calls cannot be one
             # snapshot, so the order decides which way they can disagree: a
@@ -286,58 +288,51 @@ jobs:
             # seen yet (harmless, the next compare sees them), while asking
             # for the runs first lets a push produce a head that no run in
             # the snapshot names and read as never deployed.
-            branch=$(gh_retry gh api "repos/$REPO/branches/main") \
-              || { api_down=true; branch='{"commit":{"sha":"","commit":{"committer":{"date":""}}}}'; }
-            head=$(printf '%s' "$branch" | jq -r '.commit.sha // ""')
-            # 100 rather than 30: a long-lived head with many dispatches
-            # could otherwise push its own successful deploy out of the
-            # window and read as never deployed. The window still stays,
-            # because it is what names the newest deploy of ANOTHER commit
-            # when the head has no deploy at all; a second query filtered
-            # to the head with `--commit` guarantees that head's own runs
-            # are in the snapshot no matter how much else has happened.
-            fields=attempt,databaseId,headSha,conclusion,status,createdAt,updatedAt
-            headRuns='[]'
+            tip=$(gh_retry gh api "repos/$REPO/branches/main" --jq '.commit.sha // ""') || api_down=true
+            if [[ ! "$tip" =~ ^[0-9a-f]{40}$ ]]; then api_down=true; fi
             if [ "$api_down" = false ]; then
-              runs=$(gh_retry gh run list --workflow=deploy.yml --branch main --json "$fields" --limit 100) || api_down=true
-              headRuns=$(gh_retry gh run list --workflow=deploy.yml --branch main --commit "$head" --json "$fields" --limit 100) || api_down=true
+              if ! git cat-file -e "$tip^{commit}" 2>/dev/null; then
+                git fetch --no-tags origin "$tip"
+              fi
+              equivalent=$(node --input-type=module - "$tip" <<'NODE'
+          import { pathToFileURL } from 'node:url';
+          const { equivalentPagesCommits } = await import(pathToFileURL(`${process.env.RUNNER_TEMP}/ddm-pages-inputs.mjs`));
+          console.log(JSON.stringify(equivalentPagesCommits(process.argv[2])));
+          NODE
+              )
+              head=$(jq -er '.[-1]' <<< "$equivalent")
+              committed=$(git show -s --format=%cI "$head")
+              # Filter by each equivalent SHA so unrelated runs cannot hide an
+              # older publisher. The API caps filtered queries at 1,000 results.
+              while read -r sha; do
+                if ! pages=$(gh_retry gh api --paginate --slurp \
+                    "repos/$REPO/actions/workflows/deploy.yml/runs?branch=main&head_sha=$sha&per_page=100") \
+                   || ! matches=$(jq -ce '
+                     (map(.workflow_runs) | add | unique_by(.id)) as $runs
+                     | select(length > 0 and (.[0].total_count | type) == "number"
+                         and .[0].total_count < 1000 and ($runs | length) == .[0].total_count)
+                     | [$runs[] | {attempt: .run_attempt, databaseId: .id, headSha: .head_sha,
+                         conclusion, status, createdAt: .created_at, updatedAt: .updated_at}]' <<< "$pages"); then
+                  api_down=true
+                  break
+                fi
+                runs=$(printf '%s\n%s\n' "$runs" "$matches" | jq -cs add)
+              done < <(jq -r '.[]' <<< "$equivalent")
             fi
             # CI-03: three attempts each, and still nothing. Say so and end
             # green as `in-flight`. Every step below already treats that
             # verdict as "record it, touch no issues", so an API outage
             # leaves the repository exactly as it found it.
-            if [ "$api_down" = true ]; then
-              {
-                echo "verdict=in-flight"
-                echo "sha="
-                echo "nonce="
-                echo "nonces="
-                echo "warnings=the GitHub API did not answer after three attempts"
-                echo "reason=The GitHub API did not answer after three attempts, so this run has no facts to judge main against. Nothing was compared and no issue was touched."
-              } >> "$GITHUB_OUTPUT"
-              {
-                echo "## Live compare: skipped, the GitHub API did not answer"
-                echo
-                echo "Three attempts at the branches and deploy-run reads all failed."
-                echo "A GitHub API outage is not evidence about this repository's live"
-                echo "build, so this run records \`in-flight\`, opens nothing, closes"
-                echo "nothing, and ends green. The next compare re-asks."
-                echo
-              } >> "$GITHUB_STEP_SUMMARY"
-              echo "::notice::GitHub API unavailable after three attempts; recorded in-flight and ended green."
-              exit 0
-            fi
-            runs=$(jq -n --argjson window "$runs" --argjson head "$headRuns" \
-              '($window + $head) | group_by(.databaseId) | map(.[-1])')
-            # gh run list reports ONE row per run carrying the LATEST
+            if [ "$api_down" = true ]; then incomplete_history; fi
+            # The runs endpoint reports one row per run carrying the latest
             # attempt's conclusion, so a run that deployed on attempt 1 and
             # was then re-run into a failure reads as `failure` while Pages
             # still serves what attempt 1 published. Ask the attempts API
-            # about exactly those runs (this head, not currently success,
+            # about exactly those runs (eligible SHA, not currently success,
             # more than one attempt), which is normally zero calls.
             attempts='{}'
-            candidates=$(printf '%s' "$runs" | jq -r --arg head "$head" \
-              '.[] | select(.headSha == $head and .conclusion != "success" and ((.attempt // 1) > 1))
+            candidates=$(printf '%s' "$runs" | jq -r \
+              '.[] | select(.conclusion != "success" and ((.attempt // 1) > 1))
                    | "\(.databaseId) \(.attempt)"')
             while read -r id attempt; do
               if [ -z "$id" ]; then
@@ -346,16 +341,10 @@ jobs:
               ok=false
               n=1
               while [ "$n" -lt "$attempt" ]; do
-                # </dev/null so gh cannot swallow the herestring this loop
-                # is reading from and eat the remaining candidates. `|| true`
-                # and one retry because `set -e` would otherwise turn a
-                # single API hiccup into a red compare: the answer this call
-                # is looking for is "success", and an empty answer already
-                # means "not proved to have published".
-                conclusion=$(gh api "repos/$REPO/actions/runs/$id/attempts/$n" --jq '.conclusion // ""' </dev/null 2>/dev/null || true)
-                if [ -z "$conclusion" ]; then
-                  conclusion=$(gh api "repos/$REPO/actions/runs/$id/attempts/$n" --jq '.conclusion // ""' </dev/null 2>/dev/null || true)
-                fi
+                # The CLI must not consume this loop's input. An unknown
+                # attempt conclusion cannot rule an earlier publication out.
+                conclusion=$(gh_retry gh api "repos/$REPO/actions/runs/$id/attempts/$n" --jq '.conclusion // ""' </dev/null) || incomplete_history
+                if [ -z "$conclusion" ]; then incomplete_history; fi
                 if [ "$conclusion" = "success" ]; then
                   ok=true
                   break
@@ -376,18 +365,16 @@ jobs:
               echo
               echo "Read in this order: \`main\` head, then the deploy runs."
               echo
-              echo "- head \`$head\`, committed $(printf '%s' "$branch" | jq -r .commit.commit.committer.date)"
-              echo "- deploy runs in the window: $(printf '%s' "$runs" | jq 'length')"
+              echo "- main tip \`$tip\`, latest Pages-input change \`$head\` committed $committed"
               echo
               echo "| Deploy run | attempt | status | conclusion | any attempt published | created |"
               echo "| --- | --- | --- | --- | --- | --- |"
-              printf '%s' "$runs" | jq -r --arg head "$head" \
-                '.[] | select(.headSha == $head)
-                     | "| \(.databaseId) | \(.attempt // 1) | \(.status) | \(.conclusion // "none") | \(.anyAttemptSucceeded) | \(.createdAt) |"'
+              printf '%s' "$runs" | jq -r \
+                '.[] | "| \(.databaseId) | \(.attempt // 1) | \(.status) | \(.conclusion // "none") | \(.anyAttemptSucceeded) | \(.createdAt) |"'
               echo
             } >> "$GITHUB_STEP_SUMMARY"
           fi
-          jq -n \
+          printf '%s\n%s\n' "$runs" "$equivalent" | jq -s \
             --arg eventName "$EVENT_NAME" \
             --arg wrId "$WORKFLOW_RUN_ID" \
             --arg wrSha "$WORKFLOW_RUN_SHA" \
@@ -395,15 +382,16 @@ jobs:
             --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --argjson graceMinutes 30 \
             --argjson stuckMinutes 60 \
-            --argjson runs "$runs" \
-            --argjson branch "$branch" \
+            --arg head "$head" \
+            --arg committed "$committed" \
             '{
                eventName: $eventName,
                workflowRun: (if $wrId == "" then null
                              else { id: $wrId, headSha: $wrSha, conclusion: $wrConclusion } end),
-               headSha: $branch.commit.sha,
-               headCommittedAt: $branch.commit.commit.committer.date,
-               deployRuns: $runs,
+               headSha: $head,
+               headCommittedAt: $committed,
+               equivalentHeadShas: .[1],
+               deployRuns: .[0],
                now: $now,
                graceMs: ($graceMinutes * 60000),
                stuckMs: ($stuckMinutes * 60000)
@@ -450,20 +438,7 @@ jobs:
             git fetch --depth=1 origin "$GITHUB_WORKFLOW_SHA"
           fi
           git show "$GITHUB_WORKFLOW_SHA:scripts/lib/live-receipts.mjs" > "$RUNNER_TEMP/ddm-live-receipts.mjs"
-
-      - name: Align the checkout with the resolved commit
-        id: align
-        if: ${{ steps.expect.outputs.verdict == 'verify' }}
-        run: |
-          set -euo pipefail
-          have=$(git rev-parse HEAD)
-          if [ "$have" = "$DEPLOY_SHA" ]; then
-            echo "Working tree is already $DEPLOY_SHA"
-            exit 0
-          fi
-          git fetch --depth=1 origin "$DEPLOY_SHA"
-          git checkout --detach FETCH_HEAD
-          echo "Re-checked out $DEPLOY_SHA (was $have) for the PMTiles list."
+          git show "$GITHUB_WORKFLOW_SHA:scripts/verify-live.mjs" > "$RUNNER_TEMP/ddm-verify-live.mjs"
 
       # The site URL comes from the Pages configuration (the same source
       # configure-pages reads). There is deliberately NO fallback to the
@@ -506,7 +481,7 @@ jobs:
       # Bounded propagation poll, ahead of any verdict (CI-01/5a, 2026-09-01).
       # Pages fronts a CDN; a fresh deploy has been observed live in 1813 ms
       # (run 33453720184) but the edge is entitled to be slower than that.
-      # Poll the live bytes for the deployed sha for up to 5 minutes BEFORE
+      # Poll the live bytes for the deployed SHA and nonce for up to 5 minutes before
       # anything below is allowed to call the build diverged, so a slow edge
       # can never be reported as a divergence.
       #
@@ -520,45 +495,87 @@ jobs:
       # with the two run ids in this comment.
       #
       # This is a cheap curl loop, not a second copy of the proof: it only
-      # answers "do the bytes the site serves carry this commit yet". The
+      # answers "do the bytes the site serves carry an eligible build yet". The
       # verifier below still runs and still writes the receipt. Its answer
       # is what decides the SEVERITY: propagated bytes plus a failing
       # product check is a finding worth an issue and a green run.
       - name: Poll the live stamp before judging
         id: poll
         if: ${{ steps.expect.outputs.verdict == 'verify' && steps.pages.outcome == 'success' }}
-        # The cap the review asked for: 7, so a hung curl cannot outlive the
-        # 300-second deadline plus one 60-second asset read by much.
+        # Leave runner overhead around the 300-second polling budget.
         timeout-minutes: 7
         env:
           BASE_URL: ${{ steps.pages.outputs.url }}
+          LIVE_BUILDS: ${{ steps.expect.outputs.builds }}
+          RUN_URL_PREFIX: ${{ github.server_url }}/${{ github.repository }}/actions/runs
         run: |
           set -uo pipefail
+          # A compare can accept several exact SHA/nonce pairs. Choose the
+          # observed pair before checkout, then run the full proof against it.
+          # A post-deploy proof still names exactly the pair from its event.
+          select_build() {
+            node --input-type=module -e '
+              import { readFileSync } from "node:fs";
+              import { pathToFileURL } from "node:url";
+              const env = process.env;
+              const { extractStamp, selectLiveBuild } = await import(pathToFileURL(env.RUNNER_TEMP + "/ddm-live-receipts.mjs"));
+              const stamp = extractStamp(readFileSync(0, "utf8"));
+              const build = selectLiveBuild(stamp, JSON.parse(env.LIVE_BUILDS));
+              if (build) console.log(build.sha, stamp.nonce, build.nonces.join(","));
+            '
+          }
+          accept_build() {
+            local selected sha nonce nonces
+            selected=$(select_build) || return 1
+            if [ -z "$selected" ]; then return 1; fi
+            read -r sha nonce nonces <<< "$selected"
+            {
+              echo "DEPLOY_SHA=$sha"
+              echo "DEPLOY_RUN_ID=$nonce"
+              echo "DEPLOY_RUN_NONCES=$nonces"
+              echo "DEPLOY_RUN_URL=$RUN_URL_PREFIX/$nonce"
+            } >> "$GITHUB_ENV"
+            echo "propagated=true" >> "$GITHUB_OUTPUT"
+            echo "The live stamp identifies $sha from deploy run $nonce after $attempt read(s)."
+          }
+          read_live() {
+            local remaining=$((deadline - $(date +%s)))
+            [ "$remaining" -gt 0 ] || return 1
+            if [ "$remaining" -gt "$1" ]; then remaining=$1; fi
+            curl -sf --max-time "$remaining" "$2"
+          }
           deadline=$(( $(date +%s) + 300 ))
           attempt=0
           while :; do
             attempt=$((attempt + 1))
-            index=$(curl -sf --max-time 30 "$BASE_URL" || true)
-            if printf '%s' "$index" | grep -qF "$DEPLOY_SHA"; then
-              echo "propagated=true" >> "$GITHUB_OUTPUT"
-              echo "The live index carries $DEPLOY_SHA after $attempt read(s)."
-              exit 0
-            fi
+            index=$(read_live 30 "$BASE_URL" || true)
             # The stamp normally rides in the entry script, not index.html.
             asset=$(printf '%s' "$index" | grep -oE 'assets/index-[A-Za-z0-9_-]+\.js' | head -1 || true)
-            if [ -n "$asset" ] \
-              && curl -sf --max-time 60 "${BASE_URL%/}/$asset" | grep -qF "$DEPLOY_SHA"; then
-              echo "propagated=true" >> "$GITHUB_OUTPUT"
-              echo "The live entry asset $asset carries $DEPLOY_SHA after $attempt read(s)."
+            if accept_build <<< "$index" || { [ -n "$asset" ] && entry=$(read_live 60 "${BASE_URL%/}/$asset") && accept_build <<< "$entry"; }; then
               exit 0
             fi
-            if [ "$(date +%s)" -ge "$deadline" ]; then
-              break
-            fi
-            sleep 30
+            remaining=$((deadline - $(date +%s)))
+            if [ "$remaining" -le 0 ]; then break; fi
+            if [ "$remaining" -gt 30 ]; then remaining=30; fi
+            sleep "$remaining"
           done
           echo "propagated=false" >> "$GITHUB_OUTPUT"
-          echo "::warning::The live build did not carry $DEPLOY_SHA within 5 minutes; the verifier below decides what that means."
+          echo "::warning::The live stamp did not identify an eligible commit and deploy run within 5 minutes; the verifier below decides what that means."
+
+      - name: Align the checkout with the resolved commit
+        id: align
+        if: ${{ steps.expect.outputs.verdict == 'verify' && steps.pages.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          have=$(git rev-parse HEAD)
+          if [ "$have" != "$DEPLOY_SHA" ]; then
+            git checkout --detach "$DEPLOY_SHA"
+            echo "Re-checked out $DEPLOY_SHA (was $have) for the PMTiles list."
+          fi
+          mkdir -p .ddm-live-proof/lib
+          cp "$RUNNER_TEMP/ddm-verify-live.mjs" .ddm-live-proof/verify-live.mjs
+          cp "$RUNNER_TEMP/ddm-live-receipts.mjs" .ddm-live-proof/lib/live-receipts.mjs
+          echo "DDM_LIVE_PUBLIC_DATA=$GITHUB_WORKSPACE/public/data" >> "$GITHUB_ENV"
 
       # The light half: propagation, seat, the build stamp read out of the
       # shipped script, and the PMTiles range and identity checks. No
@@ -577,7 +594,7 @@ jobs:
         run: |
           set +e
           rm -f live-receipt.json
-          node scripts/verify-live.mjs \
+          node .ddm-live-proof/verify-live.mjs \
             --light \
             --base "$BASE_URL" \
             --expect-sha "$DEPLOY_SHA" \
@@ -615,34 +632,52 @@ jobs:
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
         uses: ./.github/actions/playwright-chromium
 
-      # Best effort only. The newest kept receipt from an earlier green run
-      # of this workflow lets the verifier tell "this layer has been
-      # unavailable for a while" from "this layer was ready last time and is
-      # unavailable now", which is the difference between an upstream outage
-      # and a caught regression. When there is none (retention expired, an
-      # Actions hiccup, the first run after a change) the receipt records
-      # that the comparison was skipped rather than claiming it passed.
+      # A green workflow can carry a light proof or a product failure.
+      # Walk retained receipts in run order to find a passing deep baseline.
       - name: Fetch the previous live receipt
         id: previous
         if: ${{ !cancelled() && steps.chromium.outcome == 'success' }}
         continue-on-error: true
+        timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
+          BASE_URL: ${{ steps.pages.outputs.url }}
         run: |
           set -uo pipefail
-          mkdir -p previous
-          id=$(gh run list --workflow=verify-live.yml --status success --limit 5 \
-                 --json databaseId --jq '.[0].databaseId' 2>/dev/null || true)
-          if [ -n "${id:-}" ]; then
-            gh run download "$id" -n live-receipt -D previous >/dev/null 2>&1 || true
-          fi
-          if [ -f previous/live-receipt.json ]; then
-            echo "path=previous/live-receipt.json" >> "$GITHUB_OUTPUT"
-            echo "Comparing layer health against the receipt kept by run ${id:-unknown}."
-          else
-            echo "path=" >> "$GITHUB_OUTPUT"
-            echo "No earlier live receipt is available; the comparison will be recorded as skipped."
-          fi
+          export GH_REPO="$GITHUB_REPOSITORY"
+          previous=$(mktemp -d "$RUNNER_TEMP/ddm-previous.XXXXXX") || exit 1
+          deadline=$((SECONDS + 90))
+          # shortcut: bound the scan to 200 runs and two artifact pages, revisit if useful baselines routinely fall beyond that window.
+          runs=$(timeout 8s gh run list --workflow=verify-live.yml --branch main --status success --limit 200 \
+                   --json databaseId --jq '.[].databaseId') || runs=
+          artifacts=$(for page in 1 2; do
+            timeout 8s gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=live-receipt&per_page=100&page=$page" \
+              --jq '.artifacts[] | select(.expired == false) | .workflow_run.id // empty' || true
+          done)
+          for id in $runs; do
+            if (( SECONDS >= deadline )); then break; fi
+            if [[ "$id" == "$GITHUB_RUN_ID" ]] || ! grep -Fxq -- "$id" <<< "$artifacts"; then continue; fi
+            candidate="$previous/$id"
+            if ! timeout 8s gh run download "$id" -n live-receipt -D "$candidate" >/dev/null 2>&1; then continue; fi
+            path="$candidate/live-receipt.json"
+            if node --input-type=module - "$path" "$BASE_URL" <<'NODE'
+          import { readFileSync } from 'node:fs';
+          import { previousLayerStatuses } from './.ddm-live-proof/lib/live-receipts.mjs';
+          const [, , path, base] = process.argv;
+          try {
+            process.exitCode = previousLayerStatuses(JSON.parse(readFileSync(path, 'utf8')), base) ? 0 : 1;
+          } catch {
+            process.exitCode = 1;
+          }
+          NODE
+            then
+              echo "path=$path" >> "$GITHUB_OUTPUT"
+              echo "Comparing layer health against the passing deep receipt kept by run $id."
+              exit 0
+            fi
+          done
+          echo "path=" >> "$GITHUB_OUTPUT"
+          echo 'No usable prior deep receipt was found in the bounded search. The layer comparison will be recorded as skipped.'
 
       # Budget: up to 5 minutes of propagation polling, five range reads,
       # and six boots of up to about a minute each; the issue steps below
@@ -657,7 +692,7 @@ jobs:
         run: |
           set +e
           rm -f live-receipt.json
-          node scripts/verify-live.mjs \
+          node .ddm-live-proof/verify-live.mjs \
             --base "$BASE_URL" \
             --expect-sha "$DEPLOY_SHA" \
             --expect-nonce "$DEPLOY_RUN_NONCES" \
@@ -667,10 +702,81 @@ jobs:
           echo "exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
           exit 0
 
-      # One verdict for the steps below, whichever half produced it. The
-      # deep proof wins when it ran, because it ran either as the only
-      # check or because the light one had already failed. Missing, stale or
-      # inconsistent receipts fail closed, even after a successful stamp poll.
+      # A compare can see another eligible revision after the poll. Retry
+      # once against that exact pair, using the same PMTiles inputs.
+      - name: Identify another eligible build observed during the compare
+        id: retry-target
+        if: ${{ !cancelled() && github.event_name != 'workflow_run' && (steps.deep.outputs.exit_code == '1' || steps.light.outputs.exit_code == '1') }}
+        env:
+          LIVE_BUILDS: ${{ steps.expect.outputs.builds }}
+          LIGHT_EXIT: ${{ steps.light.outputs.exit_code }}
+          DEEP_EXIT: ${{ steps.deep.outputs.exit_code }}
+          DEEP_OUTCOME: ${{ steps.deep.outcome }}
+          BASE_URL: ${{ steps.pages.outputs.url }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync, appendFileSync } from 'node:fs';
+          import { pathToFileURL } from 'node:url';
+          const env = process.env;
+          const { evaluateVerificationReceipt, selectLiveBuild } = await import(pathToFileURL(`${env.RUNNER_TEMP}/ddm-live-receipts.mjs`));
+          const mode = env.DEEP_OUTCOME === 'skipped' ? 'light' : 'deep';
+          const exitCode = mode === 'deep' ? env.DEEP_EXIT : env.LIGHT_EXIT;
+          let receipt;
+          try { receipt = JSON.parse(readFileSync('live-receipt.json', 'utf8')); } catch {}
+          const result = evaluateVerificationReceipt(receipt, {
+            mode, exitCode, base: env.BASE_URL, sha: env.DEPLOY_SHA, nonce: env.DEPLOY_RUN_NONCES,
+          });
+          if (!result.valid || !receipt.failed.some((name) => /^(stamp|propagation):/.test(name))) process.exit(0);
+          const builds = JSON.parse(env.LIVE_BUILDS);
+          const boots = Array.isArray(receipt.boots) ? receipt.boots : [];
+          const complete = [receipt.assetStamp, ...boots].filter((stamp) => stamp?.sha && stamp?.nonce);
+          if (complete.some((stamp) => !selectLiveBuild(stamp, builds))) process.exit(0);
+          const alternatives = new Map(complete.filter((stamp) => stamp.sha !== env.DEPLOY_SHA)
+            .map(({ sha, nonce }) => [`${sha}:${nonce}`, { sha, nonce }]));
+          if (alternatives.size !== 1) process.exit(0);
+          const [{ sha, nonce }] = alternatives.values();
+          if (!/^[0-9a-f]{40}$/.test(sha) || !/^\d+$/.test(nonce)) process.exit(0);
+          appendFileSync(env.GITHUB_OUTPUT, `sha=${sha}\nnonce=${nonce}\nmode=${mode}\n`);
+          NODE
+
+      - name: Verify the other eligible build
+        id: retry
+        if: ${{ !cancelled() && steps.retry-target.outputs.sha != '' }}
+        timeout-minutes: 10
+        env:
+          BASE_URL: ${{ steps.pages.outputs.url }}
+          PREVIOUS_RECEIPT: ${{ steps.previous.outputs.path }}
+          RETRY_SHA: ${{ steps.retry-target.outputs.sha }}
+          RETRY_NONCE: ${{ steps.retry-target.outputs.nonce }}
+          RETRY_MODE: ${{ steps.retry-target.outputs.mode }}
+          RUN_URL_PREFIX: ${{ github.server_url }}/${{ github.repository }}/actions/runs
+        run: |
+          set -uo pipefail
+          mode_args=(--previous "$PREVIOUS_RECEIPT")
+          if [ "$RETRY_MODE" = light ]; then mode_args=(--light); fi
+          echo "Rechecking eligible build $RETRY_SHA (deploy run $RETRY_NONCE)." | tee -a verify-output.txt
+          node .ddm-live-proof/verify-live.mjs "${mode_args[@]}" \
+            --base "$BASE_URL" \
+            --expect-sha "$RETRY_SHA" \
+            --expect-nonce "$RETRY_NONCE" \
+            --settle-ms 60000 \
+            --out retry-receipt.json \
+            --summary "$GITHUB_STEP_SUMMARY" 2>&1 | tee -a verify-output.txt
+          exit_code=${PIPESTATUS[0]}
+          if [ "$exit_code" -gt 1 ] || [ ! -s retry-receipt.json ]; then exit 0; fi
+          cp live-receipt.json initial-live-receipt.json || exit 1
+          mv retry-receipt.json live-receipt.json || exit 1
+          {
+            echo "DEPLOY_SHA=$RETRY_SHA"
+            echo "DEPLOY_RUN_ID=$RETRY_NONCE"
+            echo "DEPLOY_RUN_NONCES=$RETRY_NONCE"
+            echo "DEPLOY_RUN_URL=$RUN_URL_PREFIX/$RETRY_NONCE"
+          } >> "$GITHUB_ENV"
+          echo "exit_code=$exit_code" >> "$GITHUB_OUTPUT"
+
+      # Use the completed retry when present, then the deep proof if it ran,
+      # otherwise the light proof. Missing, stale or inconsistent receipts
+      # fail closed, even after a successful stamp poll.
       - name: Name the verification outcome
         id: verify
         if: ${{ !cancelled() && steps.expect.outputs.verdict == 'verify' && (steps.light.outcome != 'skipped' || steps.deep.outcome != 'skipped') }}
@@ -678,8 +784,9 @@ jobs:
           LIGHT_EXIT: ${{ steps.light.outputs.exit_code }}
           DEEP_EXIT: ${{ steps.deep.outputs.exit_code }}
           DEEP_OUTCOME: ${{ steps.deep.outcome }}
+          RETRY_EXIT: ${{ steps.retry.outputs.exit_code }}
           BASE_URL: ${{ steps.pages.outputs.url }}
-          POLL_PROPAGATED: ${{ steps.poll.outputs.propagated }}
+          RUN_URL_PREFIX: ${{ github.server_url }}/${{ github.repository }}/actions/runs
         run: |
           node --input-type=module <<'NODE'
           import { readFileSync, appendFileSync } from 'node:fs';
@@ -687,13 +794,16 @@ jobs:
           const env = process.env;
           const { evaluateVerificationReceipt } = await import(pathToFileURL(`${env.RUNNER_TEMP}/ddm-live-receipts.mjs`));
           const mode = env.DEEP_OUTCOME !== 'skipped' ? 'deep' : 'light';
-          const exitCode = mode === 'deep' ? env.DEEP_EXIT : env.LIGHT_EXIT;
+          const exitCode = env.RETRY_EXIT || (mode === 'deep' ? env.DEEP_EXIT : env.LIGHT_EXIT);
           let receipt = null;
           try { receipt = JSON.parse(readFileSync('live-receipt.json', 'utf8')); } catch {}
           const result = evaluateVerificationReceipt(receipt, {
             mode, exitCode, base: env.BASE_URL, sha: env.DEPLOY_SHA,
-            nonce: env.DEPLOY_RUN_NONCES, propagated: env.POLL_PROPAGATED,
+            nonce: env.DEPLOY_RUN_NONCES,
           });
+          if (/^\d+$/.test(result.observedNonce ?? '')) {
+            appendFileSync(env.GITHUB_ENV, `OBSERVED_DEPLOY_RUN_ID=${result.observedNonce}\nOBSERVED_DEPLOY_RUN_URL=${env.RUN_URL_PREFIX}/${result.observedNonce}\n`);
+          }
           appendFileSync(env.GITHUB_OUTPUT, `mode=${mode}\nvalid=${result.valid}\nverdict=${result.verdict}\n`);
           console.log(`${mode} proof: exit ${exitCode || '(missing)'}, valid receipt ${result.valid}, verdict ${result.verdict}`);
           NODE
@@ -713,6 +823,7 @@ jobs:
           name: live-receipt
           path: |
             live-receipt.json
+            initial-live-receipt.json
             verify-output.txt
           retention-days: 30
           if-no-files-found: ignore
@@ -720,24 +831,26 @@ jobs:
       # Freshness before EVERY mutation, not only before recovery. Opening,
       # appending to, and closing the divergence issue are all claims about
       # what main and live are right now, and this run resolved its
-      # expectation minutes ago. If main moved in between, this run's
-      # evidence describes a commit that is no longer the head: the finding
+      # expectation minutes ago. If the Pages inputs changed in between,
+      # this run's evidence describes the earlier revision: the finding
       # is superseded, the next post-deploy proof or scheduled compare will
       # re-ask against the new head, and accusing the old one would be a
       # false alarm. A superseded run says so in the summary and ends green.
       #
       # One refetch immediately before the mutually exclusive issue steps
       # below, so nothing between the read and the write can move.
-      # Every step below reads DEPLOY_SHA, DEPLOY_RUN_ID, DEPLOY_RUN_URL, or
-      # EXPECT_REASON, which the `named` step wrote to $GITHUB_ENV. Because
+      # Every step below uses the expectation the `named` step wrote to
+      # $GITHUB_ENV. The receipt can also identify the observed deploy. Because
       # `!cancelled()` replaces the implicit success(), each must also
       # require that step to have succeeded, or it would speak about a build
       # it cannot name.
-      - name: Confirm the commit under proof is still the head of main
+      - name: Confirm the commit under proof still represents main's Pages inputs
         id: fresh
         if: ${{ !cancelled() && steps.named.outcome == 'success' && (steps.expect.outputs.verdict == 'verify' || steps.expect.outputs.verdict == 'undeployed') }}
         env:
           GH_TOKEN: ${{ github.token }}
+          TRIGGER_WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          TRIGGER_FINISHED: ${{ github.event.workflow_run.updated_at }}
         run: |
           set -uo pipefail
           # `unknown` is deliberately NOT `false`: a branches API that will
@@ -745,16 +858,38 @@ jobs:
           # paths below accept anything that is not a proved move; only the
           # recovery path (closing the issue) demands a positive `true`.
           head=$(gh api "repos/${{ github.repository }}/branches/main" --jq .commit.sha 2>/dev/null || true)
-          if [ -z "$head" ]; then
-            current=unknown
-            echo "::warning::Could not read the head of main; treating this run's evidence as current so a divergence is not silenced."
-          elif [ "$head" = "$DEPLOY_SHA" ]; then
+          current=unknown
+          if [ "$head" = "$DEPLOY_SHA" ]; then
             current=true
-            echo "main is still $DEPLOY_SHA."
-          else
-            current=false
-            echo "main moved from $DEPLOY_SHA to $head while this run was working."
+          elif [[ "$head" =~ ^[0-9a-f]{40}$ ]] && { git cat-file -e "$head^{commit}" 2>/dev/null || git fetch --no-tags origin "$head"; }; then
+            current=$(node --input-type=module - "$DEPLOY_SHA" "$head" <<'NODE'
+          import { pathToFileURL } from 'node:url';
+          const { samePagesInputs } = await import(pathToFileURL(`${process.env.RUNNER_TEMP}/ddm-pages-inputs.mjs`));
+          console.log(samePagesInputs(process.argv[2], process.argv[3]));
+          NODE
+            ) || current=unknown
           fi
+          # A later deployment can put a different nonce on the same Pages
+          # inputs. Retire this proof only if its receipt observed that exact
+          # revision/run pair and the publisher finished after our trigger.
+          if [ "$current" = true ] && [ -n "$TRIGGER_WORKFLOW_ID" ] && [ -n "$TRIGGER_FINISHED" ] && [ -s live-receipt.json ]; then
+            # A newer publication may first appear in a boot after the asset poll.
+            observed=$(jq -r '[.assetStamp, .boots[]?] | map(select(.sha and .nonce) | [.sha, .nonce]) | unique[] | @tsv' live-receipt.json 2>/dev/null) || observed=''
+            while read -r seen_sha seen_nonce; do
+              [[ "$seen_sha" =~ ^[0-9a-f]{40}$ && "$seen_nonce" =~ ^[0-9]+$ && "$seen_nonce" != "$DEPLOY_RUN_ID" ]] || continue
+              if run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$seen_nonce") &&
+                  jq -e --arg workflow "$TRIGGER_WORKFLOW_ID" --arg sha "$seen_sha" --arg finished "$TRIGGER_FINISHED" --arg repo "$GITHUB_REPOSITORY" '
+                    (.workflow_id | tostring) == $workflow and .head_sha == $sha and .head_branch == "main"
+                    and .head_repository.full_name == $repo
+                    and (.event == "push" or .event == "workflow_dispatch")
+                    and .conclusion == "success" and .updated_at > $finished' <<< "$run" >/dev/null; then
+                current=false
+                echo "The live receipt saw subsequent Pages deployment $seen_nonce at $seen_sha."
+                break
+              fi
+            done <<< "$observed"
+          fi
+          echo "Pages inputs for $DEPLOY_SHA are current ($current) at main tip ${head:-unknown}."
           {
             echo "head=$head"
             echo "current=$current"
@@ -784,12 +919,20 @@ jobs:
             const label = 'deploy-divergence';
             const marker = '<!-- ddm-verify-live -->';
             const deploySha = process.env.DEPLOY_SHA;
+            const observedRunId = process.env.OBSERVED_DEPLOY_RUN_ID;
+            const observedRunUrl = process.env.OBSERVED_DEPLOY_RUN_URL;
             const deployRunId = process.env.DEPLOY_RUN_ID;
             const deployRunUrl = process.env.DEPLOY_RUN_URL;
             const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
             const valid = process.env.RECEIPT_VALID === 'true';
             const failed = valid ? receipt.failed : [];
             const inconclusive = valid && receipt.inconclusive === true;
+            const expectedNonces = (process.env.DEPLOY_RUN_NONCES ?? '').split(',')
+              .map((nonce) => nonce.trim()).filter(Boolean);
+            const boots = Array.isArray(receipt?.boots) ? receipt.boots : [];
+            const wrongNonce = valid && [receipt.assetStamp, ...boots].some((stamp) =>
+              stamp?.sha === deploySha && stamp.nonce
+              && (stamp.nonce === 'dev' || (expectedNonces.length > 0 && !expectedNonces.includes(String(stamp.nonce)))));
             // Only a completed proof can classify a finding as product-only.
             const bytesProved = process.env.VERIFY_VERDICT === 'product';
             const heading = !valid
@@ -798,7 +941,9 @@ jobs:
                 ? 'Live build verification inconclusive (propagation timeout)'
                 : bytesProved
                   ? 'Live build is the right bytes; a product check failed'
-                  : 'Live build verification failed';
+                  : wrongNonce
+                    ? 'Live verification found an unexpected deployment nonce for the expected commit'
+                    : 'Live build verification failed';
             const explanation = !valid
               ? 'The verifier did not produce a valid completed receipt for this proof and build (it timed out, crashed, or returned inconsistent evidence), so the live build is unproved.'
               : inconclusive
@@ -810,7 +955,9 @@ jobs:
               marker,
               `## ${heading}`,
               '',
-              `The Pages deploy for \`${deploySha}\` ([run ${deployRunId}](${deployRunUrl})) completed, but the verification did not prove the live build.`,
+              observedRunId
+                ? `The live proof for \`${deploySha}\` observed [deploy run ${observedRunId}](${observedRunUrl}).`
+                : `The live proof expected \`${deploySha}\` ([deploy run ${deployRunId}](${deployRunUrl})).`,
               `Expectation: ${process.env.EXPECT_REASON}`,
               explanation,
               '',
@@ -822,7 +969,7 @@ jobs:
               report.trim() || '(no output captured)',
               '```',
               '',
-              '_This issue closes automatically when a later deploy verifies green while its commit is the head of main._'
+              '_This issue closes automatically when deep verification passes for the current Pages inputs on main._'
             ].join('\n');
             const open = await github.paginate(github.rest.issues.listForRepo, {
               owner: context.repo.owner,
@@ -870,12 +1017,12 @@ jobs:
               '',
               reason,
               '',
-              `No successful Pages deploy of \`${headSha}\` exists, so the live site is still serving an earlier commit and nothing was verified against it. A deploy that fails or is cancelled raises no post-deploy proof, which is why this compare runs on a schedule.`,
+              `No successful Pages deploy covers the Pages inputs introduced by \`${headSha}\`, so the live site is still serving an earlier revision and nothing was verified against it. A deploy that fails or is cancelled raises no post-deploy proof.`,
               '',
               `Deploy runs: ${deployRuns}`,
               `Compare run: ${runUrl}`,
               '',
-              '_This issue closes automatically when a later deploy verifies green while its commit is the head of main._'
+              '_This issue closes automatically when deep verification passes for the current Pages inputs on main._'
             ].join('\n');
             const open = await github.paginate(github.rest.issues.listForRepo, {
               owner: context.repo.owner,
@@ -903,14 +1050,19 @@ jobs:
             }
 
       - name: Close the divergence issue on a verified build
-        if: ${{ !cancelled() && steps.named.outcome == 'success' && steps.expect.outputs.verdict == 'verify' && steps.verify.outputs.verdict == 'pass' && steps.fresh.outputs.current == 'true' }}
+        if: >-
+          ${{ !cancelled() && steps.named.outcome == 'success'
+              && steps.expect.outputs.verdict == 'verify'
+              && steps.verify.outputs.mode == 'deep' && steps.verify.outputs.verdict == 'pass'
+              && steps.fresh.outputs.current == 'true' }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const label = 'deploy-divergence';
             const marker = '<!-- ddm-verify-live -->';
             const deploySha = process.env.DEPLOY_SHA;
-            const deployRunId = process.env.DEPLOY_RUN_ID;
+            const deployRunId = process.env.OBSERVED_DEPLOY_RUN_ID;
+            const deployRunUrl = process.env.OBSERVED_DEPLOY_RUN_URL;
             const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
             const open = await github.paginate(github.rest.issues.listForRepo, {
               owner: context.repo.owner,
@@ -925,7 +1077,7 @@ jobs:
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 issue_number: issue.number,
-                body: `The deploy of \`${deploySha}\` (deploy run ${deployRunId}, verified by ${runUrl}) proved green on the live site while that commit is the head of main. Closing.`
+                body: `The live proof for \`${deploySha}\` passed for the current Pages inputs on main.${deployRunId ? ` Observed [deploy run ${deployRunId}](${deployRunUrl}).` : ''} [Verification run](${runUrl}). Closing.`
               });
               await github.rest.issues.update({
                 owner: context.repo.owner,
@@ -952,13 +1104,13 @@ jobs:
           {
             echo "## Superseded, no issue filed"
             echo
-            echo "This run resolved \`$DEPLOY_SHA\` and did not prove it, but \`main\` has"
-            echo "since moved to \`$FRESH_HEAD\`. The finding is about a commit that is no"
-            echo "longer the head, so no issue was opened or updated and the run ends green."
+            echo "This proof for \`$DEPLOY_SHA\` was superseded by newer Pages inputs or a later deployment."
+            echo "The main tip is \`$FRESH_HEAD\`. This run ends green"
+            echo "and leaves the divergence issue unchanged."
             echo "The next post-deploy proof or scheduled compare judges the new head."
             echo
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "::notice::Superseded: main moved from $DEPLOY_SHA to $FRESH_HEAD; no divergence issue filed."
+          echo "::notice::Superseded Pages proof for $DEPLOY_SHA at main tip $FRESH_HEAD; no divergence issue filed."
 
       # The severity split (CI-01/5a, 2026-09-01). Only the BYTES red this
       # run: a `stamp:`, `propagation:`, or `seat:` finding in the receipt,
@@ -979,12 +1131,12 @@ jobs:
               && steps.fresh.outputs.current != 'false'
               && steps.verify.outputs.verdict != 'product' }}
         run: |
-          echo "::error::The live build was not proved to be $DEPLOY_SHA (deploy run $DEPLOY_RUN_ID); see the job summary and the deploy-divergence issue."
+          echo "::error::The live build was not proved to be $DEPLOY_SHA (deploy run ${OBSERVED_DEPLOY_RUN_ID:-$DEPLOY_RUN_ID}); see the job summary and the deploy-divergence issue."
           exit 1
 
       # The other half of the split: the deploy is proved, something else is
       # not. Say so in the summary, warn, and end green. The issue carries
-      # the detail and closes itself on the next green proof.
+      # the detail and closes itself on the next passing deep proof.
       - name: Record a product finding without failing the run
         if: >-
           ${{ !cancelled() && steps.named.outcome == 'success'
@@ -997,7 +1149,10 @@ jobs:
           {
             echo "## Live build is the right bytes; a product check failed"
             echo
-            echo "The live site serves \`$DEPLOY_SHA\` (deploy run $DEPLOY_RUN_ID),"
+            echo "The live site serves \`$DEPLOY_SHA\`."
+            if [ -n "${OBSERVED_DEPLOY_RUN_ID:-}" ]; then
+              echo "Observed [deploy run $OBSERVED_DEPLOY_RUN_ID]($OBSERVED_DEPLOY_RUN_URL)."
+            fi
             echo "so the deploy itself is proved. One or more product checks failed"
             echo "and the single deploy-divergence issue carries the detail. This run"
             echo "ends green because the deploy is not the thing that is wrong."

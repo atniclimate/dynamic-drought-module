@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -16,23 +16,34 @@ import {
   evaluateEmbedCorner,
   evaluateLayers,
   evaluateRange,
+  readRangeResponse,
   evaluateStamp,
   evaluateVerificationReceipt,
   expectedNonces,
   extractStamp,
   parseArgs,
+  previousLayerStatuses,
   receiptOk,
   renderSummary,
   resolveLiveExpectation,
+  selectLiveBuild,
 } from '../scripts/lib/live-receipts.mjs';
 
 test('workflow verdict requires a completed receipt from the selected proof and build', () => {
   const expected = { mode: 'deep', base: 'https://example.com/', sha: 'abc', nonce: '42', exitCode: '1', propagated: 'true' };
   const receipt = {
     mode: 'deep', base: expected.base, expectSha: 'abc', expectNonce: '42',
+    assetStamp: { sha: 'abc', nonce: '42' },
     checks: [{ name: 'boot:root', ok: false }], failed: ['boot:root'], diverged: false,
   };
-  assert.deepEqual(evaluateVerificationReceipt(receipt, expected), { valid: true, verdict: 'product' });
+  assert.deepEqual(evaluateVerificationReceipt(receipt, expected), { valid: true, verdict: 'product', observedNonce: '42' });
+  for (const assetStamp of [null, { sha: 'abc', nonce: '41' }, { sha: 'old', nonce: '42' }]) {
+    const noBootStamp = { ...receipt, assetStamp, boots: [{ sha: null, nonce: null }] };
+    assert.equal(evaluateVerificationReceipt(noBootStamp, expected).verdict, 'fail');
+  }
+  const bootStamp = { ...receipt, assetStamp: null, boots: [{ sha: 'abc', nonce: '42' }] };
+  assert.deepEqual(evaluateVerificationReceipt(bootStamp, { ...expected, propagated: 'false' }),
+    { valid: true, verdict: 'product', observedNonce: '42' });
   for (const bad of [null, {}, { ...receipt, mode: 'light' }, { ...receipt, expectSha: 'old' },
     { ...receipt, expectNonce: '41' }, { ...receipt, base: 'https://other.example/' },
     { ...receipt, checks: [] }, { ...receipt, checks: [null] }, { ...receipt, failed: [] },
@@ -43,10 +54,12 @@ test('workflow verdict requires a completed receipt from the selected proof and 
     assert.deepEqual(evaluateVerificationReceipt(receipt, { ...expected, exitCode }), { valid: false, verdict: 'fail' });
   }
   const passed = { ...receipt, checks: [{ name: 'boot:root', ok: true }], failed: [] };
-  assert.deepEqual(evaluateVerificationReceipt(passed, { ...expected, exitCode: '0' }), { valid: true, verdict: 'pass' });
-  assert.equal(evaluateVerificationReceipt(passed, { ...expected, exitCode: '0', propagated: 'false' }).verdict, 'fail');
+  assert.deepEqual(evaluateVerificationReceipt(passed, { ...expected, exitCode: '0' }),
+    { valid: true, verdict: 'pass', observedNonce: '42' });
   const divergent = { ...receipt, checks: [{ name: 'stamp:root', ok: false }], failed: ['stamp:root'], diverged: true };
-  assert.deepEqual(evaluateVerificationReceipt(divergent, expected), { valid: true, verdict: 'fail' });
+  assert.deepEqual(evaluateVerificationReceipt(divergent, expected), { valid: true, verdict: 'fail', observedNonce: '42' });
+  const wrongNonce = { ...divergent, assetStamp: { sha: 'abc', nonce: '41' } };
+  assert.deepEqual(evaluateVerificationReceipt(wrongNonce, expected), { valid: true, verdict: 'fail' });
 });
 
 test('workflow runs its receipt classifier and fails a crash despite a successful stamp poll', () => {
@@ -56,31 +69,46 @@ test('workflow runs its receipt classifier and fails a crash despite a successfu
   const policy = steps.find((step) => step.id === 'policy');
   assert(steps.indexOf(policy) < steps.findIndex((step) => step.id === 'align'));
   assert.match(policy.run, /git show "\$GITHUB_WORKFLOW_SHA:scripts\/lib\/live-receipts\.mjs"/);
+  assert.match(policy.run, /git show "\$GITHUB_WORKFLOW_SHA:scripts\/verify-live\.mjs"/);
+  assert.match(steps.find((step) => step.id === 'align').run, /DDM_LIVE_PUBLIC_DATA=\$GITHUB_WORKSPACE\/public\/data/);
+  for (const id of ['light', 'deep']) {
+    assert.match(steps.find((step) => step.id === id).run, /node \.ddm-live-proof\/verify-live\.mjs/);
+  }
   assert.match(steps.find((step) => step.id === 'pages').run, /url="\$\{url%\/\}\/"/);
   const dir = mkdtempSync(join(tmpdir(), 'ddm-live-verdict-'));
   const receipt = {
-    mode: 'deep', base: 'https://example.com/', expectSha: 'abc', expectNonce: '42',
+    mode: 'deep', base: 'https://example.com/', expectSha: 'abc', expectNonce: '42,43',
+    assetStamp: { sha: 'abc', nonce: '42' },
     checks: [{ name: 'boot:root', ok: false }], failed: ['boot:root'], diverged: false,
   };
   try {
     copyFileSync(new URL('../scripts/lib/live-receipts.mjs', import.meta.url), join(dir, 'ddm-live-receipts.mjs'));
-    for (const [body, exitCode, verdict] of [
+    for (const [body, exitCode, verdict, mode = 'deep'] of [
       ['not json', '1', 'fail'], [JSON.stringify({ ...receipt, mode: 'light' }), '1', 'fail'],
       [JSON.stringify(receipt), '1', 'product'],
       [JSON.stringify({ ...receipt, checks: [{ name: 'boot:root', ok: true }], failed: [] }), '0', 'pass'],
+      [JSON.stringify({ ...receipt, mode: 'light', checks: [{ name: 'stamp:assets', ok: true }], failed: [] }), '0', 'pass', 'light'],
     ]) {
       writeFileSync(join(dir, 'live-receipt.json'), body);
       const output = join(dir, 'output');
+      const envOutput = join(dir, 'env');
       writeFileSync(output, '');
+      writeFileSync(envOutput, '');
       const run = spawnSync(process.execPath, ['--input-type=module', '-e', source], {
         cwd: dir, encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: output, RUNNER_TEMP: dir,
-          DEEP_OUTCOME: 'success', DEEP_EXIT: exitCode, LIGHT_EXIT: '1',
-          BASE_URL: receipt.base, DEPLOY_SHA: 'abc', DEPLOY_RUN_NONCES: '42', POLL_PROPAGATED: 'true' },
+          DEEP_OUTCOME: mode === 'deep' ? 'success' : 'skipped',
+          DEEP_EXIT: mode === 'deep' ? exitCode : '', LIGHT_EXIT: mode === 'light' ? exitCode : '1',
+          BASE_URL: receipt.base, DEPLOY_SHA: 'abc', DEPLOY_RUN_NONCES: '42,43', DEPLOY_RUN_ID: '43',
+          GITHUB_ENV: envOutput, RUN_URL_PREFIX: 'https://github.example/owner/repo/actions/runs' },
       });
       assert.ifError(run.error);
       assert.equal(run.status, 0, run.stderr);
       const outputs = Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => line.split('=')));
       assert.equal(outputs.verdict, verdict);
+      assert.equal(outputs.mode, mode);
+      const deployment = readFileSync(envOutput, 'utf8');
+      assert.equal(deployment, verdict === 'fail' ? ''
+        : 'OBSERVED_DEPLOY_RUN_ID=42\nOBSERVED_DEPLOY_RUN_URL=https://github.example/owner/repo/actions/runs/42\n');
       const context = { cancelled: () => false, steps: {
         named: { outcome: 'success' }, expect: { outputs: { verdict: 'verify' } },
         verify: { outcome: 'success', outputs }, fresh: { outputs: { current: 'true' } },
@@ -89,14 +117,124 @@ test('workflow runs its receipt classifier and fails a crash despite a successfu
       for (const [name, enabled] of [
         ['Fail the run when verification is incomplete or the live bytes diverge', verdict === 'fail'],
         ['Record a product finding without failing the run', verdict === 'product'],
-        ['Close the divergence issue on a verified build', verdict === 'pass'],
+        ['Close the divergence issue on a verified build', verdict === 'pass' && mode === 'deep'],
       ]) {
         const condition = steps.find((step) => step.name === name).if.slice(3, -2).trim();
-        assert.equal(runInNewContext(condition, context), enabled, `${name}: ${verdict}`);
+        assert.equal(runInNewContext(condition, context), enabled, `${name}: ${mode} ${verdict}`);
       }
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('divergence issue recognizes unexpected browser nonces for the expected commit', async () => {
+  const steps = parse(readFileSync(new URL('../.github/workflows/verify-live.yml', import.meta.url), 'utf8')).jobs.verify.steps;
+  const { with: { script } } = steps.find((step) => step.name === 'Open or update the divergence issue');
+  const context = { repo: { owner: 'owner', repo: 'repo' }, serverUrl: 'https://github.example', runId: 10 };
+  for (const [boot, expectedNonces, wrongNonce] of [
+    [{ sha: 'abc', nonce: '41' }, '42, 43', true],
+    [{ sha: 'abc', nonce: '43' }, '42, 43', false],
+    [{ sha: 'old', nonce: '41' }, '42, 43', false],
+    [{ sha: 'abc', nonce: null }, '42, 43', false],
+    [{ sha: 'abc', nonce: '41' }, '', false],
+    [{ sha: 'abc', nonce: 'dev' }, '', true],
+  ]) {
+    const receipt = { assetStamp: { sha: 'abc', nonce: '42' }, boots: [boot], failed: ['stamp:root'] };
+    const issues = [];
+    const github = {
+      paginate: async () => [],
+      rest: { issues: { create: async (issue) => issues.push(issue) } },
+    };
+    const fs = { readFileSync: (path) => path === 'live-receipt.json' ? JSON.stringify(receipt) : 'proof report' };
+    await runInNewContext(`(async () => { ${script} })()`, {
+      require: () => fs,
+      process: { env: { RECEIPT_VALID: 'true', VERIFY_VERDICT: 'fail', DEPLOY_SHA: 'abc', DEPLOY_RUN_NONCES: expectedNonces } },
+      github,
+      context,
+    });
+    assert.equal(issues.length, 1);
+    assert.equal(issues[0].labels[0], 'deploy-divergence');
+    const heading = wrongNonce ? 'Live verification found an unexpected deployment nonce for the expected commit'
+      : 'Live build verification failed';
+    assert(issues[0].body.startsWith(`<!-- ddm-verify-live -->\n## ${heading}\n`));
+    assert.match(issues[0].body, /Failed checks: `stamp:root`/);
+    assert.match(issues[0].body, /proof report/);
+  }
+});
+
+const previousBase = 'https://example.test/';
+const passingDeep = {
+  base: previousBase, mode: 'deep', failed: [], diverged: false,
+  checks: Object.keys(EXPECTED_BOOT_LAYERS).map((name) => ({ name: `layers:${name}`, ok: true })),
+  boots: Object.keys(EXPECTED_BOOT_LAYERS).map((name) => ({
+    name, layers: [{ key: 'states', status: 'ready' }],
+  })),
+};
+
+test('only a passing same-site deep receipt supplies an earlier layer baseline', () => {
+  assert.deepEqual(previousLayerStatuses(passingDeep, previousBase).get('root'), { states: 'ready' });
+  for (const invalid of [
+    null, { ...passingDeep, mode: 'light', boots: [] },
+    { ...passingDeep, base: 'https://other.test/' },
+    { ...passingDeep, failed: ['layers:root'] },
+    { ...passingDeep, checks: [{ name: 'layers:root', ok: false }] },
+    { ...passingDeep, boots: passingDeep.boots.slice(1) },
+    { ...passingDeep, boots: [{ name: 'root', layers: [] }, ...passingDeep.boots.slice(1)] },
+    { ...passingDeep, boots: [{ name: 'root', layers: [{ key: 'states', status: 'loading' }] }, ...passingDeep.boots.slice(1)] },
+  ]) {
+    assert.equal(previousLayerStatuses(invalid, previousBase), null);
+  }
+});
+
+test('baseline lookup skips current, expired, light, failed and missing final receipts', (t) => {
+  const steps = parse(readFileSync(new URL('../.github/workflows/verify-live.yml', import.meta.url), 'utf8')).jobs.verify.steps;
+  const step = steps.find(({ id }) => id === 'previous');
+  const dir = mkdtempSync(join(tmpdir(), 'ddm-live-baseline-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, '.ddm-live-proof', 'lib'), { recursive: true });
+  copyFileSync(new URL('../scripts/lib/live-receipts.mjs', import.meta.url), join(dir, '.ddm-live-proof', 'lib', 'live-receipts.mjs'));
+  writeFileSync(join(dir, 'good.json'), JSON.stringify(passingDeep));
+  writeFileSync(join(dir, 'light.json'), JSON.stringify({ ...passingDeep, mode: 'light', boots: [] }));
+  writeFileSync(join(dir, 'failed.json'), JSON.stringify({ ...passingDeep, failed: ['layers:root'] }));
+  const bash = process.platform === 'win32'
+    ? join(spawnSync('git', ['--exec-path'], { encoding: 'utf8', windowsHide: true }).stdout.trim(), '../../../bin/bash.exe')
+    : 'bash';
+  const fake = `
+    timeout() { shift; "$@"; }
+    gh() {
+      case "$1 $2" in
+        'run list') printf '%s\\n' 99 98 97 96 95 94 ;;
+        'api '*)
+          if [[ "$2" == *'&page=1' ]]; then printf '%s\\n' 99 97 96 95;
+          else printf '%s\\n' 94; fi ;;
+        'run download')
+          echo "$3" >> downloads
+          mkdir -p "$7"
+          case "$3" in
+            97) cp light.json "$7/live-receipt.json" ;;
+            96) cp failed.json "$7/live-receipt.json" ;;
+            95) cp good.json "$7/initial-live-receipt.json" ;;
+            94) if [[ "$FOUND_BASELINE" == true ]]; then cp good.json "$7/live-receipt.json"; fi ;;
+            *) return 1 ;;
+          esac ;;
+      esac
+    }
+  `;
+  for (const found of [true, false]) {
+    writeFileSync(join(dir, 'output'), '');
+    writeFileSync(join(dir, 'downloads'), '');
+    const result = spawnSync(bash, ['-c', `${fake}\n${step.run}`], {
+      cwd: dir, encoding: 'utf8', windowsHide: true, timeout: 60_000,
+      env: { ...process.env, GITHUB_REPOSITORY: 'owner/repo', GITHUB_RUN_ID: '99',
+        RUNNER_TEMP: '.', GITHUB_OUTPUT: 'output', BASE_URL: previousBase, FOUND_BASELINE: String(found) },
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(join(dir, 'downloads'), 'utf8'), '97\n96\n95\n94\n');
+    const output = readFileSync(join(dir, 'output'), 'utf8');
+    if (found) assert.match(output, /^path=.*\/94\/live-receipt\.json\n$/);
+    else assert.equal(output, 'path=\n');
   }
 });
 
@@ -182,6 +320,46 @@ test('evaluateRange requires 206 with a Content-Range from byte 0 and a body of 
   assert.equal(evaluateRange({ ...row, status: 200, contentRange: null, bytes: 35252210 }).ok, false);
   assert.equal(evaluateRange({ ...row, contentRange: 'bytes 100-16483/35252210' }).ok, false);
   assert.equal(evaluateRange({ ...row, bytes: 10 }).ok, false);
+  assert.equal(evaluateRange({ ...row, contentRange: 'bytes 0-0/35252210', bytes: 1 }).ok, false);
+  assert.equal(evaluateRange({ ...row, contentRange: 'bytes 0-16384/35252210', bytes: 16385 }).ok, false);
+});
+
+test('a complete range for a short archive passes', async () => {
+  const res = new Response(new Uint8Array(256), {
+    status: 206, headers: { 'Content-Range': 'bytes 0-255/256' },
+  });
+  const row = await readRangeResponse(res, { name: 'a.pmtiles', localBytes: 256 });
+  assert.equal(row.bytes, 256);
+  assert.equal(evaluateRange(row).ok, true);
+});
+
+test('range probe cancels invalid responses before reading their bodies', async () => {
+  for (const [status, contentRange] of [[200, null], [206, 'bytes 0-0/35252210']]) {
+    let canceled = false;
+    const body = new ReadableStream({
+      pull() { assert.fail('invalid range body was read'); },
+      cancel() { canceled = true; },
+    }, { highWaterMark: 0 });
+    const headers = contentRange ? { 'Content-Range': contentRange } : {};
+    const res = new Response(body, { status, headers });
+    const row = await readRangeResponse(res, { name: 'a.pmtiles', localBytes: 35252210 });
+    assert.equal(canceled, true);
+    assert.equal(row.status, status);
+    assert.equal(evaluateRange(row).ok, false);
+  }
+});
+
+test('range probe cancels a body that exceeds the declared span', async () => {
+  let canceled = false;
+  const body = new ReadableStream({
+    pull(controller) { controller.enqueue(new Uint8Array(257)); },
+    cancel() { canceled = true; },
+  }, { highWaterMark: 0 });
+  const res = new Response(body, { status: 206, headers: { 'Content-Range': 'bytes 0-255/256' } });
+  const row = await readRangeResponse(res, { name: 'a.pmtiles', localBytes: 256 });
+  assert.equal(canceled, true);
+  assert.equal(row.bytes, 257);
+  assert.equal(evaluateRange(row).ok, false);
 });
 
 test('evaluateRange fails when the served archive is not the size of the checked-out one', () => {
@@ -434,6 +612,9 @@ test('a successful workflow_run verifies the commit and run id that deploy built
   });
   assert.equal(out.verdict, 'verify');
   assert.equal(out.sha, HEAD, 'the deploy run head sha wins over the current head of main');
+  assert.deepEqual(out.builds, [{ sha: HEAD, nonces: ['33240334529'] }]);
+  assert.equal(selectLiveBuild({ sha: HEAD, nonce: '33240334528' }, out.builds), null);
+  assert.deepEqual(selectLiveBuild({ sha: HEAD, nonce: '33240334529' }, out.builds), out.builds[0]);
   assert.equal(out.nonce, '33240334529');
   assert.match(out.reason, /post-deploy proof: deploy run 33240334529/);
 });
@@ -459,6 +640,45 @@ test('a dispatched compare behaves like the scheduled one and names its event', 
   assert.equal(out.verdict, 'verify');
   assert.equal(out.nonce, '7');
   assert.match(out.reason, /^workflow_dispatch compare:/);
+});
+
+test('a docs-only main tip preserves the exact older publishable SHA and nonce', () => {
+  const docsTip = 'cccccccccccccccccccccccccccccccccccccccc';
+  const out = resolveLiveExpectation(scheduled({
+    eventName: 'workflow_dispatch',
+    equivalentHeadShas: [docsTip, HEAD],
+    deployRuns: [run({ databaseId: 42 }), run({ databaseId: 9, headSha: OLDER })],
+  }));
+  assert.equal(out.verdict, 'verify');
+  assert.equal(out.sha, HEAD);
+  assert.deepEqual(out.builds, [{ sha: HEAD, nonces: ['42'] }]);
+});
+
+test('equivalent dispatches keep their own nonces and can both be proved', () => {
+  const docsTip = 'cccccccccccccccccccccccccccccccccccccccc';
+  const out = resolveLiveExpectation(scheduled({
+    equivalentHeadShas: [docsTip, HEAD],
+    deployRuns: [
+      run({ databaseId: 42 }),
+      run({ databaseId: 43, headSha: docsTip, createdAt: minutesBefore(25) }),
+    ],
+  }));
+  assert.equal(out.sha, docsTip);
+  assert.deepEqual(selectLiveBuild({ sha: HEAD, nonce: '42' }, out.builds), { sha: HEAD, nonces: ['42'] });
+  assert.deepEqual(selectLiveBuild({ sha: docsTip, nonce: '43' }, out.builds), { sha: docsTip, nonces: ['43'] });
+  assert.equal(selectLiveBuild({ sha: docsTip, nonce: '42' }, out.builds), null);
+  assert.equal(selectLiveBuild({ sha: HEAD, nonce: '43' }, out.builds), null);
+  assert.equal(selectLiveBuild({ sha: OLDER, nonce: '42' }, out.builds), null);
+});
+
+test('a docs-only advance does not forgive a failed deployment of changed Pages inputs', () => {
+  const docsTip = 'cccccccccccccccccccccccccccccccccccccccc';
+  const out = resolveLiveExpectation(scheduled({
+    equivalentHeadShas: [docsTip, HEAD],
+    deployRuns: [run({ conclusion: 'failure' }), run({ databaseId: 9, headSha: OLDER })],
+  }));
+  assert.equal(out.verdict, 'undeployed');
+  assert.equal(out.sha, HEAD);
 });
 
 test('when the same commit deployed successfully twice, both runs are accepted and the newest is named', () => {

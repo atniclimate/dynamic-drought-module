@@ -35,7 +35,7 @@ const DEFAULTS = Object.freeze({
   light: false,
   // Pages propagation wait: the CDN can serve the previous build briefly
   // after deploy-pages returns, so the driver polls the referenced assets
-  // for the expected SHA up to this long, at this interval.
+  // for the expected SHA and nonce up to this long, at this interval.
   settleMs: 300_000,
   intervalMs: 15_000,
   // Every active layer pill must be terminal inside this ceiling after
@@ -144,11 +144,17 @@ export function extractStamp(text) {
   return { sha: read('Sha'), nonce: read('Nonce') };
 }
 
+export function selectLiveBuild(stamp, builds) {
+  return builds.find((build) => build.nonces.length && evaluateStamp(stamp, build).ok) ?? null;
+}
+
 export function evaluateAssets(rows) {
   const reasons = rows.filter((r) => r.status !== 200).map((r) => `${r.status} ${r.url}`);
   if (rows.length === 0) reasons.push('index.html referenced no assets');
   return { ok: reasons.length === 0, reasons };
 }
+
+export const RANGE_BYTES = 16_384;
 
 /**
  * One PMTiles archive's byte-range answer.
@@ -160,21 +166,51 @@ export function evaluateAssets(rows) {
  * Content-Range names must equal it, so the archive the site serves is the
  * archive that build shipped and not last month's.
  */
-export function evaluateRange(row) {
+function rangeHeaderReasons(row) {
   const reasons = [];
   if (row.status !== 206) reasons.push(`status ${row.status}`);
   const m = row.contentRange ? /^bytes 0-(\d+)\/(\d+)$/.exec(row.contentRange) : null;
   if (!m) reasons.push(`content-range ${row.contentRange ?? 'absent'}`);
-  else if (row.bytes !== Number(m[1]) + 1) reasons.push(`body ${row.bytes} bytes, range promised ${Number(m[1]) + 1}`);
   if (m && Number.isFinite(row.localBytes)) {
     const served = Number(m[2]);
     if (served !== row.localBytes) {
       reasons.push(`served archive is ${served} bytes, the checked-out ${row.name} is ${row.localBytes}`);
     }
+    const expected = Math.min(RANGE_BYTES, row.localBytes);
+    if (Number(m[1]) + 1 !== expected) reasons.push(`content-range ${row.contentRange}, expected ${expected} bytes from byte 0`);
   } else if (!Number.isFinite(row.localBytes)) {
     reasons.push(`the checked-out size of ${row.name} is unknown, so the served archive cannot be identified`);
   }
+  return reasons;
+}
+
+export function evaluateRange(row) {
+  const reasons = rangeHeaderReasons(row);
+  if (reasons.length === 0) {
+    const expected = Math.min(RANGE_BYTES, row.localBytes);
+    if (row.bytes !== expected) reasons.push(`body ${row.bytes} bytes, range promised ${expected}`);
+  }
   return { ok: reasons.length === 0, reasons };
+}
+
+export async function readRangeResponse(res, { name, url, localBytes }) {
+  const row = {
+    name, url, localBytes,
+    status: res.status,
+    contentRange: res.headers.get('content-range'),
+    acceptRanges: res.headers.get('accept-ranges'),
+    bytes: 0,
+  };
+  if (rangeHeaderReasons(row).length > 0) {
+    await res.body?.cancel();
+  } else if (res.body) {
+    const expected = Math.min(RANGE_BYTES, localBytes);
+    for await (const chunk of res.body) {
+      row.bytes += chunk.byteLength;
+      if (row.bytes > expected) break;
+    }
+  }
+  return row;
 }
 
 /**
@@ -313,6 +349,29 @@ export function receiptOk(receipt) {
   return receipt.checks.length > 0 && receipt.checks.every((c) => c.ok);
 }
 
+/** Layer observations from a completed passing deep proof of this site. */
+export function previousLayerStatuses(receipt, base) {
+  if (receipt?.base !== base || receipt.mode !== 'deep' || receipt.diverged !== false
+      || !Array.isArray(receipt.failed) || receipt.failed.length !== 0
+      || !Array.isArray(receipt.checks) || !receipt.checks.every((check) => check?.ok === true)
+      || !Array.isArray(receipt.boots)) return null;
+
+  const bootNames = Object.keys(EXPECTED_BOOT_LAYERS);
+  if (receipt.boots.length !== bootNames.length) return null;
+  const byBoot = new Map();
+  for (const boot of receipt.boots) {
+    if (!bootNames.includes(boot?.name) || byBoot.has(boot.name)
+        || !receipt.checks.some((check) => check.name === `layers:${boot.name}`)
+        || !Array.isArray(boot.layers) || boot.layers.length === 0
+        || boot.layers.some((layer) => !layer?.key || typeof layer.key !== 'string'
+          || !TERMINAL_STATUSES.has(layer.status) || layer.disappeared)) return null;
+    const statuses = Object.fromEntries(boot.layers.map(({ key, status }) => [key, status]));
+    if (Object.keys(statuses).length !== boot.layers.length) return null;
+    byBoot.set(boot.name, statuses);
+  }
+  return byBoot;
+}
+
 /** A crashed verifier must not inherit a light receipt or a successful stamp poll. */
 export function evaluateVerificationReceipt(receipt, expected) {
   const invalid = { valid: false, verdict: 'fail' };
@@ -326,9 +385,15 @@ export function evaluateVerificationReceipt(receipt, expected) {
   if (JSON.stringify(failed) !== JSON.stringify(receipt.failed)
       || receipt.diverged !== diverged
       || expected.exitCode !== (failed.length ? '1' : '0')) return invalid;
+  // Every boot may fail before it reads a stamp. A SHA in the poll or in
+  // the expected fields alone cannot prove which deployment served the bytes.
+  const stamps = [receipt.assetStamp, ...(Array.isArray(receipt.boots) ? receipt.boots : [])];
+  const observed = stamps.filter((stamp) => evaluateStamp(stamp, expected).ok);
+  const nonces = new Set(observed.map((stamp) => String(stamp.nonce)));
   return {
     valid: true,
-    verdict: expected.propagated !== 'true' || diverged ? 'fail' : failed.length ? 'product' : 'pass',
+    verdict: diverged || !observed.length ? 'fail' : failed.length ? 'product' : 'pass',
+    ...(nonces.size === 1 ? { observedNonce: String(observed[0].nonce) } : {}),
   };
 }
 
@@ -529,7 +594,9 @@ const asMinutes = (ms) => Math.max(0, Math.round(ms / 60_000));
  * @param {string} input.eventName `workflow_run`, `schedule`, or `workflow_dispatch`.
  * @param {?{id: (string|number), headSha: string, conclusion: ?string}} input.workflowRun
  *   The deploy run that raised a `workflow_run` event, else null.
- * @param {string} input.headSha Current head commit of main.
+ * @param {string} input.headSha Most recent Pages-input change on main.
+ * @param {string[]} [input.equivalentHeadShas] The unchanged first-parent suffix of main,
+ *   including headSha, latest first. A dispatch can publish any exact SHA in this set.
  * @param {(string|number)} input.headCommittedAt Committer date of that commit.
  * @param {Array<{databaseId: (string|number), headSha: string, conclusion: ?string,
  *   status: ?string, createdAt: ?string, updatedAt: ?string,
@@ -569,6 +636,7 @@ export function resolveLiveExpectation(input) {
       sha: String(run.headSha),
       nonce: String(run.id),
       nonces: [String(run.id)],
+      builds: [{ sha: String(run.headSha), nonces: [String(run.id)] }],
       warnings: [],
       reason: `post-deploy proof: deploy run ${run.id} published ${run.headSha}`,
     };
@@ -584,7 +652,9 @@ export function resolveLiveExpectation(input) {
   const nowMs = toMs(input?.now, 'now');
   const headMs = toMs(input?.headCommittedAt, 'headCommittedAt');
   const runs = Array.isArray(input?.deployRuns) ? input.deployRuns : [];
-  const forHead = runs.filter((run) => String(run?.headSha ?? '') === headSha);
+  const eligibleShas = new Set([...(input.equivalentHeadShas ?? []), headSha]);
+  const eligibleRuns = runs.filter((run) => eligibleShas.has(run?.headSha));
+  const forHead = eligibleRuns.filter((run) => run.headSha === headSha);
 
   // Every deploy that ever published main's head is an acceptable answer,
   // even when a later rerun is still running or has since failed: any of
@@ -594,30 +664,38 @@ export function resolveLiveExpectation(input) {
   // actually published (the 2026-08-29 review's wrong-nonce defect), so the
   // whole set travels to the verifier in creation order and the receipt
   // records the member that matched.
-  const publishedRuns = byCreation(forHead.filter(isPublished));
+  const publishedRuns = byCreation(eligibleRuns.filter(isPublished));
   if (publishedRuns.length > 0) {
-    // A NEWER run for the same commit that has not concluded yet may
+    // A run for equivalent inputs that has not concluded yet may
     // already have completed its deploy-pages step, in which case the site
     // is serving that run's nonce while the run list still calls it
     // unfinished. Excluding it made the site's honest answer a failure, so
     // an unfinished run for this head joins the accepted set. It cannot
     // cause a false pass in the other direction: the stamp only carries
     // that nonce if that run really did publish it.
-    const stillRunning = forHead.filter((run) => !isFinished(run) && !isPublished(run));
+    const stillRunning = eligibleRuns.filter((run) => !isFinished(run) && !isPublished(run));
     const accepted = byCreation([...publishedRuns, ...stillRunning]);
-    const nonces = accepted.map((run) => String(run.databaseId));
-    const primary = String(publishedRuns[publishedRuns.length - 1].databaseId);
+    const primaryRun = publishedRuns.at(-1);
+    const bySha = new Map();
+    for (const run of accepted) {
+      if (!bySha.has(run.headSha)) bySha.set(run.headSha, { sha: run.headSha, nonces: [] });
+      bySha.get(run.headSha).nonces.push(String(run.databaseId));
+    }
+    const builds = [...bySha.values()];
+    const { sha, nonces } = bySha.get(primaryRun.headSha);
+    const primary = String(primaryRun.databaseId);
     const tail = nonces.length > 1 ? ` (accepting any of ${nonces.join(', ')})` : '';
     const running = stillRunning.length
-      ? `; deploy run ${stillRunning.map((run) => run.databaseId).join(', ')} for the same commit has not concluded and may already have replaced it`
+      ? `; deploy run ${stillRunning.map((run) => run.databaseId).join(', ')} for ${builds.length === 1 ? 'the same commit' : 'equivalent Pages inputs'} has not concluded and may already have replaced it`
       : '';
     return {
       verdict: 'verify',
-      sha: headSha,
+      sha,
       nonce: primary,
       nonces,
+      builds,
       warnings: [],
-      reason: `${eventName} compare: main head ${headSha} was published by deploy run ${primary}${tail}${running}`,
+      reason: `${eventName} compare: ${sha === headSha ? 'main head' : 'equivalent Pages revision'} ${sha} was published by deploy run ${primary}${tail}${running}`,
     };
   }
 
@@ -627,7 +705,7 @@ export function resolveLiveExpectation(input) {
   // rule), or `requested` would otherwise keep this compare green forever,
   // which is the silence DDM-P0-T04 exists to end. Measured from the RUN's
   // creation, not the commit's: the run is the thing that is stuck.
-  const running = newest(forHead.filter((run) => !isFinished(run)));
+  const running = newest(eligibleRuns.filter((run) => !isFinished(run)));
   if (running) {
     const startedMs = createdMs(running);
     // An unreadable createdAt must not mean "started just now, wait

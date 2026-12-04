@@ -18,12 +18,8 @@ on:
     # part of the deployed tree and a change to one of them IS a deploy.
     # Only documentation that lives outside the build is listed here.
     #
-    # NOTE for whoever restores the daily compare (verify-live.yml, after
-    # 2026-09-11): after a paths-ignore push, main's head is deliberately
-    # not the deployed sha, so the `undeployed` verdict will accuse a commit
-    # that was correctly never deployed. Relax that verdict before the
-    # schedule comes back. The post-deploy workflow_run path is unaffected:
-    # it proves the sha its own deploy published.
+    # Keep these paths aligned with scripts/lib/pages-inputs.mjs. Both the
+    # deploy freshness check and live proof use the same exclusions.
     paths-ignore:
       - '*.md'
       - 'tests/README.md'
@@ -41,20 +37,6 @@ on:
 # through GET /repos/{owner}/{repo}/pages.
 permissions:
   contents: read
-
-# Serialize deploys on a single "pages" group and cancel any superseded
-# in-progress run. GitHub Pages serves "latest commit wins", so when
-# several commits land in a burst there is no value in deploying the
-# intermediate states; collapsing to the newest commit also avoids the
-# back-to-back deployments that can trip the Pages backend into a
-# transient "Deployment failed, try again later" (observed 2026-07-02 on
-# a burst of docs commits). A superseded run reads as intentionally
-# cancelled rather than emailing a failure, which `false` would do for
-# every extra deploy it ran to completion.
-concurrency:
-  # Non-main dispatches cannot cancel an eligible main publication.
-  group: ${{ github.ref == 'refs/heads/main' && 'pages' || format('pages-ineligible-{0}', github.run_id) }}
-  cancel-in-progress: true
 
 jobs:
   build:
@@ -130,6 +112,11 @@ jobs:
     # Validate already proved the candidate; publish this gate's artifact.
     needs: [build]
     runs-on: ubuntu-latest
+    # Queue completed builds without evicting a newer candidate when an old
+    # run is retried. Recheck freshness after acquiring the publication slot.
+    concurrency:
+      group: ddm-pages-publish
+      queue: max
     permissions:
       contents: read
       pages: write
@@ -138,22 +125,17 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url || steps.deployment_retry.outputs.page_url }}
     steps:
-      # Freshness gate (2026-08-28 review): a "re-run failed jobs" of an
-      # OLD run keeps that run's commit and its already-uploaded artifact,
-      # so without this check it could deploy a superseded build, cancel a
-      # newer run in the pages concurrency group, and then verify green
-      # against itself. A run whose commit is no longer the head of main is
-      # obsolete and stops here without deploying.
-      - name: Confirm this commit is still the head of main
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          head=$(gh api "repos/${{ github.repository }}/branches/main" --jq .commit.sha)
-          if [ "$head" != "${{ github.sha }}" ]; then
-            echo "::error::main is now $head; this run's ${{ github.sha }} is obsolete and will not be deployed."
-            exit 1
-          fi
-          echo "main is still ${{ github.sha }}"
+      - name: Checkout freshness policy and commit history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          sparse-checkout: |
+            /scripts/check-pages-freshness.mjs
+            /scripts/lib/pages-inputs.mjs
+          sparse-checkout-cone-mode: false
+
+      - name: Confirm this artifact still represents main's publishable inputs
+        run: node scripts/check-pages-freshness.mjs
       # The Pages backend intermittently fails the status poll with an
       # upstream "Deployment failed, try again later" even though the build
       # and artifact are fine (observed 2026-07-02, twice). The manual remedy
@@ -169,6 +151,10 @@ jobs:
       - name: Wait before retrying the transient Pages failure
         if: steps.deployment.outcome == 'failure'
         run: sleep 30
+
+      - name: Recheck freshness after the retry delay
+        if: steps.deployment.outcome == 'failure'
+        run: node scripts/check-pages-freshness.mjs
 
       - name: Deploy (retry after transient failure)
         id: deployment_retry

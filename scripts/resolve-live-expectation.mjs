@@ -14,7 +14,8 @@
  *   {
  *     "eventName": "workflow_run" | "schedule" | "workflow_dispatch",
  *     "workflowRun": { "id": 123, "headSha": "...", "conclusion": "success" } | null,
- *     "headSha": "<current head of main>",
+ *     "headSha": "<latest Pages-input change on main>",
+ *     "equivalentHeadShas": ["<main tip>", "...", "<latest Pages-input change>"],
  *     "headCommittedAt": "<committer date of that commit, ISO 8601>",
  *     "deployRuns": [ { "databaseId": 1, "headSha": "...", "conclusion": "...",
  *                       "status": "...", "createdAt": "...", "updatedAt": "..." } ],
@@ -107,6 +108,7 @@ const lines = [
   `sha=${sha}`,
   `nonce=${nonce}`,
   `nonces=${nonces}`,
+  `builds=${JSON.stringify(expectation.builds ?? [])}`,
   `warnings=${warnings}`,
   `reason=${reason}`,
 ];
