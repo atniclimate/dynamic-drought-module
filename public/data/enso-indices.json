@@ -1,5 +1,5 @@
 {
-  "retrieved": "2026-11-30",
+  "retrieved": "2026-12-07",
   "sourceQuotes": [
     {
       "text": "NOAA's Climate Prediction Center, which is part of the National Weather Service, declares the onset of an El Nino episode when the 3-month average sea-surface temperature departure exceeds 0.5 C in the east-central equatorial Pacific [between 5 N-5 S and 170 W-120 W].",
@@ -27,12 +27,12 @@
     "sourceUrl": "https://www.cpc.ncep.noaa.gov/data/indices/RONI.ascii.txt",
     "attribution": "NOAA Climate Prediction Center (CPC), public domain U.S. Government work",
     "description": "CPC primary operational ENSO index. The Oceanic Nino Index with the tropical-mean sea surface temperature trend removed; the application leads with its current-conditions state (CPC onset rule) and reports the five-season episode classification beside it.",
-    "published": "2026-11-03",
+    "published": "2026-12-03",
     "state": {
       "conditions": "el-nino",
-      "episode": "neutral",
+      "episode": "el-nino",
       "direction": "strengthening",
-      "emerging": true,
+      "emerging": false,
       "threshold": 0.5,
       "conditionsRule": "https://www.cpc.ncep.noaa.gov/products/analysis_monitoring/ensostuff/ensofaq.shtml",
       "episodeRule": "https://www.cpc.ncep.noaa.gov/products/analysis_monitoring/enso/roni/"
@@ -51,22 +51,16 @@
       "updateCadence": "by the 5th of each month",
       "methodUrl": "https://www.cpc.ncep.noaa.gov/products/analysis_monitoring/enso/roni/"
     },
-    "phase": "neutral",
+    "phase": "el-nino",
     "latest": {
-      "seas": "ASO",
+      "seas": "SON",
       "year": 2026,
-      "anom": 1.97,
+      "anom": 2.15,
       "preliminary": true,
       "exceedsThreshold": true,
       "thresholdSide": "above"
     },
     "values": [
-      {
-        "seas": "SON",
-        "year": 2023,
-        "anom": 1.3,
-        "preliminary": false
-      },
       {
         "seas": "OND",
         "year": 2023,
@@ -269,12 +263,18 @@
         "seas": "JAS",
         "year": 2026,
         "anom": 1.69,
-        "preliminary": true
+        "preliminary": false
       },
       {
         "seas": "ASO",
         "year": 2026,
-        "anom": 1.97,
+        "anom": 2.01,
+        "preliminary": true
+      },
+      {
+        "seas": "SON",
+        "year": 2026,
+        "anom": 2.15,
         "preliminary": true
       }
     ]
@@ -284,7 +284,7 @@
     "sourceUrl": "https://www.cpc.ncep.noaa.gov/data/indices/oni.ascii.txt",
     "attribution": "NOAA Climate Prediction Center (CPC), public domain U.S. Government work",
     "description": "Three-month running mean of the Nino 3.4 sea surface temperature anomaly, retained as the long historical-continuity comparison behind the operational RONI headline.",
-    "published": "2026-11-03",
+    "published": "2026-12-03",
     "state": {
       "conditions": "el-nino",
       "episode": "el-nino",
@@ -310,20 +310,14 @@
     },
     "phase": "el-nino",
     "latest": {
-      "seas": "ASO",
+      "seas": "SON",
       "year": 2026,
-      "anom": 2.46,
+      "anom": 2.73,
       "preliminary": true,
       "exceedsThreshold": true,
       "thresholdSide": "above"
     },
     "values": [
-      {
-        "seas": "SON",
-        "year": 2023,
-        "anom": 1.74,
-        "preliminary": false
-      },
       {
         "seas": "OND",
         "year": 2023,
@@ -526,12 +520,18 @@
         "seas": "JAS",
         "year": 2026,
         "anom": 2.16,
-        "preliminary": true
+        "preliminary": false
       },
       {
         "seas": "ASO",
         "year": 2026,
-        "anom": 2.46,
+        "anom": 2.51,
+        "preliminary": true
+      },
+      {
+        "seas": "SON",
+        "year": 2026,
+        "anom": 2.73,
         "preliminary": true
       }
     ]
@@ -541,22 +541,15 @@
     "sourceUrl": "https://www.cpc.ncep.noaa.gov/data/indices/detrend.nino34.ascii.txt",
     "attribution": "NOAA Climate Prediction Center (CPC), public domain U.S. Government work",
     "description": "Analyzed monthly Nino 3.4 sea surface temperature anomaly, retained as a fast-moving companion and never used as an ENSO phase declaration on its own.",
-    "published": "2026-11-03",
+    "published": "2026-12-03",
     "latest": {
       "year": 2026,
-      "month": 10,
-      "total": 29.39,
+      "month": 11,
+      "total": 29.53,
       "climAdjust": 26.71,
-      "anom": 2.68
+      "anom": 2.82
     },
     "values": [
-      {
-        "year": 2023,
-        "month": 11,
-        "total": 28.72,
-        "climAdjust": 26.71,
-        "anom": 2.01
-      },
       {
         "year": 2023,
         "month": 12,
@@ -793,14 +786,21 @@
         "month": 9,
         "total": 29.26,
         "climAdjust": 26.71,
-        "anom": 2.55
+        "anom": 2.54
       },
       {
         "year": 2026,
         "month": 10,
-        "total": 29.39,
+        "total": 29.54,
         "climAdjust": 26.71,
-        "anom": 2.68
+        "anom": 2.83
+      },
+      {
+        "year": 2026,
+        "month": 11,
+        "total": 29.53,
+        "climAdjust": 26.71,
+        "anom": 2.82
       }
     ]
   },
@@ -811,22 +811,15 @@
     "description": "Weekly Nino 3.4 sea surface temperature and anomaly on the 1991-2020 base period. Each date is the centre of its week, as the file states on its own first line. Retained as an observed trajectory read and never used as an ENSO phase declaration, which CPC makes from three-month averages.",
     "basePeriod": "1991-2020",
     "dateMeaning": "week centre",
-    "published": "2026-11-30",
+    "published": "2026-12-07",
     "latest": {
       "year": 2026,
-      "month": 11,
-      "day": 25,
-      "total": 30.1,
-      "anom": 3.4
+      "month": 12,
+      "day": 2,
+      "total": 30.2,
+      "anom": 3.5
     },
     "values": [
-      {
-        "year": 2025,
-        "month": 12,
-        "day": 3,
-        "total": 26.2,
-        "anom": -0.5
-      },
       {
         "year": 2025,
         "month": 12,
@@ -1183,6 +1176,13 @@
         "day": 25,
         "total": 30.1,
         "anom": 3.4
+      },
+      {
+        "year": 2026,
+        "month": 12,
+        "day": 2,
+        "total": 30.2,
+        "anom": 3.5
       }
     ]
   },
@@ -1191,11 +1191,11 @@
     "sourceUrl": "https://www.cpc.ncep.noaa.gov/data/indices/soi",
     "attribution": "NOAA Climate Prediction Center (CPC), public domain U.S. Government work",
     "description": "Standardized monthly SOI second block, retained only as a supporting ocean-atmosphere agreement flag and never used to drive the ENSO phase.",
-    "published": "2026-11-03",
+    "published": "2026-12-02",
     "block": "standardized",
     "latest": {
       "year": 2026,
-      "month": 10,
+      "month": 11,
       "value": -1.1
     },
     "values": [
@@ -1372,7 +1372,7 @@
       {
         "year": 2026,
         "month": 11,
-        "value": null
+        "value": -1.1
       },
       {
         "year": 2026,
